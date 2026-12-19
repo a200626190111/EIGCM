@@ -1,0 +1,7 @@
+Parameter,Balanced,High
+Accuracy,2.0,1.0
+Skyres,10,15
+Idres,16,32
+Sky-engine nlev,4,5
+Sun-engine nlev,5,6
+Srcnlev,2,3

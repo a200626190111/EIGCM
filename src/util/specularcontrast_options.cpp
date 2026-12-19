@@ -104,6 +104,7 @@ void usage(FILE *stream)
         "  --normal-samples count      legacy alias; count must equal 2*4^level\n"
         "  --save-normals file         save normals with view/modifier/material/primitive sources\n"
         "  --save-reflection-paths f   save sourced ordered 2R paths and originating views\n"
+        "  --cached-reflections normals paths  reuse saved 1R/2R paths with --auto-materials\n"
         "  -M file                     optional mirror material filter (default all)\n"
         "  --proposal-modifiers file   material filter used only for path-tree proposals\n"
         "  --transparent-modifiers f   legacy external prefilter pass list only\n"
@@ -123,6 +124,7 @@ void usage(FILE *stream)
         "  --direct-specular-only      suppress direct diffuse terms (built-in backend)\n"
         "  --no-origin-reuse           trace duplicate co-located view rays separately\n"
         "  --mirror-illuminance-output f output 1R/2R view-plane illuminance in lux\n"
+        "  --cross-term-output file     export retained specular samples\n"
         "  -n count                    Radiance worker count (default 1)\n"
         "  -b count                    solar modifiers/batch (default 32)\n"
         "  --view-batch-size count     viewpoints held per pass (default 32)\n"
@@ -234,6 +236,8 @@ Options parse_options(int argc, char *argv[])
                  argument == "--illuminance-output")
             options.mirror_illuminance_output_path = require_option_value(
                 index, argc, argv, argument);
+        else if (argument == "--cross-term-output")
+            options.cross_term_path = require_option_value(index, argc, argv, argument);
         else if (argument == "-o" || argument == "--output")
             options.output_path = require_option_value(index, argc, argv, argument);
         else if (argument == "--save-normals")
@@ -241,6 +245,10 @@ Options parse_options(int argc, char *argv[])
         else if (argument == "--save-reflection-paths" ||
                  argument == "--save-paths")
             options.save_paths_path = require_option_value(index, argc, argv, argument);
+        else if (argument == "--cached-reflections") {
+            options.cached_normals_path = require_option_value(index, argc, argv, argument);
+            options.cached_paths_path = require_option_value(index, argc, argv, argument);
+        }
         else if (argument == "--oconv")
             options.oconv = require_option_value(index, argc, argv, argument);
         else if (argument == "--rcontrib")
@@ -560,6 +568,12 @@ void validate_options(const Options &options)
             options.output_path == options.mirror_illuminance_output_path)
         throw std::runtime_error(
             "contrast and mirror illuminance outputs must use different files");
+    if (!options.cross_term_path.empty() &&
+            (options.cross_term_path == options.output_path ||
+             options.cross_term_path == options.mirror_illuminance_output_path ||
+             options.cross_term_path == options.save_normals_path ||
+             options.cross_term_path == options.save_paths_path))
+        throw std::runtime_error("cross-term output must use a separate file");
     if (options.integrated_path_check && options.separate_path_prefilter)
         throw std::runtime_error(
             "--integrated-path-check and --separate-path-prefilter are mutually exclusive");
@@ -583,6 +597,19 @@ void validate_options(const Options &options)
             !options.normal_rad_path.empty() || options.all_normal_pairs))
         throw std::runtime_error(
             "--auto-materials requires automatic path-tree discovery");
+    if (!options.cached_normals_path.empty()) {
+        if (!options.auto_materials || !options.reflection_octree.empty() ||
+                options.allowlist_fallback_level >= 0)
+            throw std::runtime_error(
+                "--cached-reflections requires --auto-materials without a search override");
+        for (const auto &input : {options.cached_normals_path, options.cached_paths_path}) {
+            require_file(input, "reflection cache file");
+            if (input == options.output_path || input == options.cross_term_path ||
+                    input == options.save_normals_path || input == options.save_paths_path ||
+                    input == options.mirror_illuminance_output_path)
+                throw std::runtime_error("reflection cache must not be an output file");
+        }
+    }
     if (options.auto_materials && !options.proposal_modifiers_path.empty())
         throw std::runtime_error(
             "--auto-materials determines proposal modifiers from the octree");

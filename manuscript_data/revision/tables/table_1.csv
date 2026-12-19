@@ -1,0 +1,5 @@
+Case,Fenestration configuration,Abbreviation,Principal optical characteristic
+C1,Specular Venetian blinds,SVB,Directional solar reflection from specular slats
+C2,Prismatic daylight-redirecting fenestration,PDRF,Concentrated and redirected transmission peaks
+C3,Electrochromic glazing,ECG,State-dependent solar transmittance
+C4,Specular Venetian blinds combined with frosted glazing represented by a Radiance trans material,SVB–FG,Coupled specular reflection and rough transmission

@@ -1,0 +1,3 @@
+"BSDF_format","Raytraverse_seconds","EIGCM_seconds","speedup","stage_sum_seconds","total_minus_stage_sum_seconds","Raytraverse_timing_scope","EIGCM_timing_scope","EIGCM_archived_seconds"
+"Klems","131.121","32.849593223","3.991556276203573","131.078","0.043000000000006366","archived; not rebenchmarked in the EIGCM session","C2 V1, MF1, 4399 steps, 16 workers, fixed groups with cross term; excludes one-time TDS preprocessing.","26.874"
+"TensorTree","2695.43","48.857589626999996","55.16911539390461","2695.3849999999998","0.04500000000007276","archived; not rebenchmarked in the EIGCM session","C2 V1, MF1, 4399 steps, 16 workers, fixed groups with cross term; excludes one-time TDS preprocessing.","64.33"

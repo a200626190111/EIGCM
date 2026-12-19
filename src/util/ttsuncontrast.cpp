@@ -9,6 +9,7 @@ static const char RCSid[] = "$Id$";
  */
 
 #include "bsdf.h"
+#include "platform.h"
 #include "standard.h"
 #include "object.h"
 #include "face.h"
@@ -18,6 +19,7 @@ static const char RCSid[] = "$Id$";
 #include "rtprocess.h"
 #include "rtio.h"
 #include "rtmath.h"
+#include "glarecross.h"
 
 #include <algorithm>
 #include <array>
@@ -25,6 +27,7 @@ static const char RCSid[] = "$Id$";
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -202,6 +205,11 @@ struct Options {
     std::string views_path;
     std::string suns_path;
     std::string output_path;
+    std::string cross_term_path;
+    std::string peak_sample_path;
+    std::string query_directions_path;
+    bool query_annual = false;
+    bool query_shared = false;
     std::string visibility_octree;
     std::string auto_bsdf_octree;
     std::string rtrace = "rtrace";
@@ -1409,6 +1417,316 @@ double source_luminance_for_outgoing(
         sun.luminance*sun.omega*radiance_factor;
 }
 
+void prepare_incidence(const WindowGroup &group,
+                       const std::vector<Vec3> &disk_world,
+                       std::vector<Vec3> &incident,
+                       std::vector<double> &incident_cosine,
+                       std::vector<double> &tau)
+{
+    incident.resize(disk_world.size());
+    incident_cosine.assign(disk_world.size(), 0.0);
+    tau.assign(disk_world.size(), 0.0);
+    for (std::size_t k = 0; k < disk_world.size(); ++k) {
+        incident[k] = world_to_local(group, disk_world[k]);
+        if (incident[k][2] >= -kEpsilon)
+            continue;
+        incident_cosine[k] = -incident[k][2];
+        FVECT in_vector;
+        copy_to_fvect(in_vector, incident[k]);
+        tau[k] = SDdirectHemi(in_vector, SDsampSpT, group.bsdf);
+    }
+}
+
+std::vector<Vec3> load_query_directions(const std::string &path)
+{
+    std::ifstream input(path.c_str());
+    if (!input)
+        throw std::runtime_error("cannot open direction query file");
+    std::vector<Vec3> directions;
+    std::string line;
+    while (std::getline(input, line)) {
+        std::istringstream row(line);
+        Vec3 dir;
+        std::string extra;
+        if (!(row >> dir[0] >> dir[1] >> dir[2]) || (row >> extra) ||
+                !std::isfinite(norm(dir)))
+            throw std::runtime_error("expected one finite dx dy dz per line");
+        directions.push_back(normalized(dir, "query direction"));
+    }
+    if (!input.eof() || directions.empty())
+        throw std::runtime_error("empty or unreadable direction query");
+    return directions;
+}
+
+void query_directional_luminance(const Options &options,
+                                const Viewpoint &view, const Sun &sun)
+{
+    const std::vector<Vec3> directions =
+        load_query_directions(options.query_directions_path);
+    std::vector<double> luminance(directions.size(), 0.0);
+    std::vector<PendingContribution> pending;
+    if (sun.active) {
+        const std::vector<Vec3> disk_world =
+            solar_disk_directions(sun, options.sun_disk_samples);
+        for (const WindowGroup &group : options.groups) {
+            std::vector<Vec3> incident;
+            std::vector<double> cosine, tau;
+            prepare_incidence(group, disk_world, incident, cosine, tau);
+            for (std::size_t i = 0; i < directions.size(); ++i) {
+                const Vec3 &dir = directions[i];
+                if (dot(dir, view.direction) <= kEpsilon)
+                    continue;
+                double distance;
+                if (!ray_intersects_group(view, dir, group, distance))
+                    continue;
+                const Vec3 outgoing = world_to_local(
+                    group, Vec3{{-dir[0], -dir[1], -dir[2]}});
+                const double value = source_luminance_for_outgoing(
+                    options, group, sun, incident, cosine, tau,
+                    1.0/disk_world.size(), outgoing);
+                if (value <= 0.0)
+                    continue;
+                PendingContribution record;
+                record.origin = view.origin;
+                record.direction = dir;
+                record.result_index = i;
+                record.target_distance = distance;
+                record.value = value;
+                pending.push_back(record);
+                if (pending.size() >= static_cast<std::size_t>(
+                        options.visibility_batch))
+                    flush_visibility(options, pending, luminance);
+            }
+        }
+        flush_visibility(options, pending, luminance);
+    }
+    std::ofstream file;
+    if (!options.output_path.empty()) {
+        file.open(options.output_path.c_str());
+        if (!file)
+            throw std::runtime_error("cannot open directional luminance output");
+    }
+    std::ostream &output = file.is_open() ? file : std::cout;
+    output.precision(12);
+    for (double value : luminance)
+        output << value << '\n';
+    output.flush();
+    if (!output)
+        throw std::runtime_error("cannot write directional luminance");
+}
+
+std::vector<std::uint32_t> visible_group_cells(
+    const Options &options, const WindowGroup &group, const Viewpoint &view,
+    const std::vector<Vec3> &dirs)
+{
+    std::vector<double> visible(dirs.size(), 0.0);
+    std::vector<PendingContribution> pending;
+    for (std::size_t i = 0; i < dirs.size(); ++i) {
+        double distance;
+        if (dot(dirs[i], view.direction) <= kEpsilon ||
+                !ray_intersects_group(view, dirs[i], group, distance))
+            continue;
+        PendingContribution record;
+        record.origin = view.origin;
+        record.direction = dirs[i];
+        record.result_index = i;
+        record.target_distance = distance;
+        record.value = 1.0;
+        pending.push_back(record);
+        if (pending.size() >= static_cast<std::size_t>(options.visibility_batch))
+            flush_visibility(options, pending, visible);
+    }
+    flush_visibility(options, pending, visible);
+    std::vector<std::uint32_t> indices;
+    for (std::size_t i = 0; i < visible.size(); ++i)
+        if (visible[i])
+            indices.push_back(static_cast<std::uint32_t>(i));
+    return indices;
+}
+
+void query_annual_luminance(const Options &options,
+                           const Viewpoint &view, const std::vector<Sun> &suns)
+{
+    const std::vector<Vec3> directions =
+        load_query_directions(options.query_directions_path);
+    if (directions.size() > UINT32_MAX || suns.size() > UINT32_MAX)
+        throw std::runtime_error("direction or solar count exceeds binary limits");
+    struct QueryRay {
+        std::size_t index;
+        Vec3 outgoing;
+    };
+    std::vector<std::vector<QueryRay> > group_rays(options.groups.size());
+    std::vector<unsigned char> covered(directions.size(), 0);
+    // Visibility is geometric and is identical for all solar records.
+    for (std::size_t g = 0; g < options.groups.size(); ++g) {
+        const WindowGroup &group = options.groups[g];
+        for (std::uint32_t i : visible_group_cells(options, group, view, directions)) {
+            const Vec3 &dir = directions[i];
+            group_rays[g].push_back({i, world_to_local(
+                group, Vec3{{-dir[0], -dir[1], -dir[2]}})});
+            covered[i] = 1;
+        }
+    }
+    std::vector<std::uint32_t> indices;
+    std::vector<std::size_t> compact_index(directions.size());
+    for (std::size_t i = 0; i < covered.size(); ++i)
+        if (covered[i]) {
+            compact_index[i] = indices.size();
+            indices.push_back(static_cast<std::uint32_t>(i));
+        }
+    for (auto &rays : group_rays)
+        for (QueryRay &ray : rays)
+            ray.index = compact_index[ray.index];
+    std::ofstream file;
+    if (!options.output_path.empty()) {
+        file.open(options.output_path.c_str(), std::ios::binary);
+        if (!file)
+            throw std::runtime_error("cannot open annual luminance output");
+    } else {
+        SET_FILE_BINARY(stdout);
+    }
+    std::ostream &output = file.is_open() ? file : std::cout;
+    const std::uint32_t header[] = {0x01020304,
+        static_cast<std::uint32_t>(directions.size()),
+        static_cast<std::uint32_t>(suns.size()),
+        static_cast<std::uint32_t>(indices.size())};
+    output.write(reinterpret_cast<const char *>(header), sizeof(header));
+    if (!indices.empty())
+        output.write(reinterpret_cast<const char *>(indices.data()),
+                     indices.size()*sizeof(indices[0]));
+    output.flush();
+    std::vector<double> luminance(indices.size());
+    std::vector<float> row(indices.size());
+    for (const Sun &sun : suns) {
+        std::fill(luminance.begin(), luminance.end(), 0.0);
+        if (sun.active && !indices.empty()) {
+            const std::vector<Vec3> disk_world =
+                solar_disk_directions(sun, options.sun_disk_samples);
+            for (std::size_t g = 0; g < options.groups.size(); ++g) {
+                if (group_rays[g].empty())
+                    continue;
+                const WindowGroup &group = options.groups[g];
+                std::vector<Vec3> incident;
+                std::vector<double> cosine, tau;
+                prepare_incidence(group, disk_world, incident, cosine, tau);
+                if (std::none_of(tau.begin(), tau.end(),
+                    [](double value) { return value > kEpsilon; }))
+                    continue;
+                for (const QueryRay &ray : group_rays[g])
+                    luminance[ray.index] += source_luminance_for_outgoing(
+                        options, group, sun, incident, cosine, tau,
+                        1.0/disk_world.size(), ray.outgoing);
+            }
+        }
+        std::copy(luminance.begin(), luminance.end(), row.begin());
+        if (!row.empty())
+            output.write(reinterpret_cast<const char *>(row.data()),
+                         row.size()*sizeof(row[0]));
+        if (!output)
+            throw std::runtime_error("cannot write annual directional luminance");
+    }
+    output.flush();
+    if (!output)
+        throw std::runtime_error("cannot finish annual directional luminance");
+}
+
+template <class T>
+void write_query_data(std::ostream &out, const T *data, std::size_t count)
+{
+    if (count)
+        out.write(reinterpret_cast<const char *>(data), count * sizeof(T));
+    if (!out)
+        throw std::runtime_error("cannot write shared directional luminance");
+}
+
+void query_shared_luminance(const Options &options,
+                            const std::vector<Viewpoint> &views,
+                            const std::vector<Sun> &suns)
+{
+    const std::vector<Vec3> dirs = load_query_directions(options.query_directions_path);
+    if (dirs.size() > UINT32_MAX || suns.size() > UINT32_MAX ||
+            views.size() > UINT32_MAX || options.groups.size() > UINT32_MAX)
+        throw std::runtime_error("shared query exceeds binary limits");
+    struct SharedGroup {
+        std::vector<std::uint32_t> cells;
+        std::vector<Vec3> outgoing;
+        std::vector<std::vector<std::uint32_t> > visible;
+    };
+    std::vector<SharedGroup> work(options.groups.size());
+    for (std::size_t g = 0; g < options.groups.size(); ++g) {
+        const WindowGroup &group = options.groups[g];
+        SharedGroup &item = work[g];
+        std::vector<unsigned char> used(dirs.size(), 0);
+        item.visible.reserve(views.size());
+        for (const Viewpoint &view : views) {
+            item.visible.push_back(visible_group_cells(options, group, view, dirs));
+            for (std::uint32_t i : item.visible.back())
+                used[i] = 1;
+        }
+        std::vector<std::uint32_t> compact(dirs.size());
+        for (std::size_t i = 0; i < dirs.size(); ++i) {
+            if (!used[i])
+                continue;
+            compact[i] = static_cast<std::uint32_t>(item.cells.size());
+            item.cells.push_back(static_cast<std::uint32_t>(i));
+            item.outgoing.push_back(world_to_local(
+                group, Vec3{{-dirs[i][0], -dirs[i][1], -dirs[i][2]}}));
+        }
+        for (auto &mask : item.visible)
+            for (std::uint32_t &i : mask)
+                i = compact[i];
+    }
+
+    std::ofstream file;
+    if (!options.output_path.empty()) {
+        file.open(options.output_path.c_str(), std::ios::binary);
+        if (!file)
+            throw std::runtime_error("cannot open shared directional output");
+    } else {
+        SET_FILE_BINARY(stdout);
+    }
+    std::ostream &out = file.is_open() ? file : std::cout;
+    const std::uint32_t header[] = {0x54545353,
+        static_cast<std::uint32_t>(dirs.size()), static_cast<std::uint32_t>(suns.size()),
+        static_cast<std::uint32_t>(views.size()), static_cast<std::uint32_t>(work.size())};
+    write_query_data(out, header, 5);
+    for (const SharedGroup &item : work) {
+        std::uint32_t count = static_cast<std::uint32_t>(item.cells.size());
+        write_query_data(out, &count, 1);
+        write_query_data(out, item.cells.data(), item.cells.size());
+        for (const auto &mask : item.visible) {
+            count = static_cast<std::uint32_t>(mask.size());
+            write_query_data(out, &count, 1);
+            write_query_data(out, mask.data(), mask.size());
+        }
+    }
+    std::vector<double> luminance;
+    for (const Sun &sun : suns) {
+        const std::vector<Vec3> disk_world = sun.active ?
+            solar_disk_directions(sun, options.sun_disk_samples) : std::vector<Vec3>();
+        for (std::size_t g = 0; g < work.size(); ++g) {
+            const WindowGroup &group = options.groups[g];
+            const SharedGroup &item = work[g];
+            luminance.assign(item.cells.size(), 0.0);
+            if (sun.active && !item.cells.empty()) {
+                std::vector<Vec3> incident;
+                std::vector<double> cosine, tau;
+                prepare_incidence(group, disk_world, incident, cosine, tau);
+                if (std::any_of(tau.begin(), tau.end(), [](double v) { return v > kEpsilon; }))
+                    for (std::size_t i = 0; i < item.outgoing.size(); ++i)
+                        luminance[i] = source_luminance_for_outgoing(
+                            options, group, sun, incident, cosine, tau,
+                            1.0 / disk_world.size(), item.outgoing[i]);
+            }
+            // Keep double precision until the consumer has combined visible groups.
+            write_query_data(out, luminance.data(), luminance.size());
+        }
+    }
+    out.flush();
+    if (!out)
+        throw std::runtime_error("cannot finish shared directional output");
+}
+
 AdaptivePeakCell evaluate_adaptive_cell(
         const Options &options, const WindowGroup &group, const Sun &sun,
         const std::vector<Vec3> &incident,
@@ -2074,18 +2392,9 @@ PeakReconstructionResult integrate_group_sun(
 {
     const std::vector<Vec3> disk_world = solar_disk_directions(
         sun, options.sun_disk_samples);
-    std::vector<Vec3> incident(disk_world.size());
-    std::vector<double> incident_cosine(disk_world.size(), 0.0);
-    std::vector<double> tau(disk_world.size(), 0.0);
-    for (std::size_t k = 0; k < disk_world.size(); ++k) {
-        incident[k] = world_to_local(group, disk_world[k]);
-        if (incident[k][2] >= -kEpsilon)
-            continue;
-        incident_cosine[k] = -incident[k][2];
-        FVECT in_vector;
-        copy_to_fvect(in_vector, incident[k]);
-        tau[k] = SDdirectHemi(in_vector, SDsampSpT, group.bsdf);
-    }
+    std::vector<Vec3> incident;
+    std::vector<double> incident_cosine, tau;
+    prepare_incidence(group, disk_world, incident, incident_cosine, tau);
 
     srandom(static_cast<unsigned long>(options.seed) ^
             static_cast<unsigned long>(time_index*2654435761u) ^
@@ -2349,11 +2658,17 @@ bool adaptive_cells_touch(const GlareDirectionSample &first,
     return overlap_u && overlap_v;
 }
 
+struct PeakSampleRecord {
+    uint32_t view, time, source, reserved;
+    double direction[3], luminance, solid_angle, position;
+};
+
 std::size_t accumulate_peak_clusters(
         const Options &options,
         const std::vector<GlareDirectionSample> &peak_samples,
         const std::vector<Viewpoint> &views, std::size_t nsteps,
-        std::vector<double> &contrast)
+        std::vector<double> &contrast, GlareCrossWriter *cross,
+        std::ofstream *peak_output)
 {
     std::vector<std::size_t> order;
     order.reserve(peak_samples.size());
@@ -2428,6 +2743,12 @@ std::size_t accumulate_peak_clusters(
         const std::size_t view_index = result_index/nsteps;
         if (view_index >= views.size())
             throw std::runtime_error("invalid clustered result index");
+        std::vector<double> cross_scale;
+        if (cross)
+            cross_scale.resize(count, 0.0);
+        std::vector<double> positions;
+        if (peak_output)
+            positions.resize(count, 0.0);
         for (std::size_t root = 0; root < count; ++root) {
             if (omega[root] <= kEpsilon || parent[root] != root)
                 continue;
@@ -2439,8 +2760,29 @@ std::size_t accumulate_peak_clusters(
                 source_direction, views[view_index].direction, options.up);
             contrast[result_index] += average_luminance*average_luminance*
                                       omega[root]/(position*position);
+            if (cross)
+                cross_scale[root] = 2*average_luminance/(position*position);
+            if (peak_output)
+                positions[root] = position;
             ++source_count;
         }
+        if (cross || peak_output)
+            for (std::size_t i = 0; i < count; ++i) {
+                const GlareDirectionSample &sample = peak_samples[order[begin+i]];
+                const std::size_t root = peak_root(parent, i);
+                if (cross)
+                    cross->add(view_index, result_index%nsteps, sample.direction,
+                        cross_scale[root]*sample.solid_angle);
+                if (peak_output && positions[root] > 0.0) {
+                    const PeakSampleRecord record = {
+                        static_cast<uint32_t>(view_index),
+                        static_cast<uint32_t>(result_index%nsteps),
+                        static_cast<uint32_t>(root), 0,
+                        {sample.direction[0], sample.direction[1], sample.direction[2]},
+                        sample.luminance, sample.solid_angle, positions[root]};
+                    peak_output->write(reinterpret_cast<const char *>(&record), sizeof(record));
+                }
+            }
         begin = end;
     }
     return source_count;
@@ -2494,6 +2836,17 @@ void usage(FILE *stream)
         "  --bsdf-samples n         outgoing importance samples per sun/group (256)\n"
         "  --adaptive-peak-cells    reconstruct resolvable peaks with equal-solid-angle\n"
         "                           cells; fall back for subcell peaks (default)\n"
+        "  --candidate-boundary-peaks\n"
+        "                           trace peak boundaries from importance anchors\n"
+        "  --adaptive-boundary-fallback\n"
+        "                           use boundary search only for unresolved cells\n"
+        "  --importance-peak-clusters\n"
+        "                           cluster the original importance samples\n"
+        "  --cluster-peaks          alias for --importance-peak-clusters\n"
+        "  --independent-peak-samples\n"
+        "                           integrate each sample separately (legacy)\n"
+        "  --cross-term-output file  export retained clustered peak samples\n"
+        "  --peak-sample-output file export directional luminance and cluster IDs for analysis\n"
         "  --peak-cluster-factor d adjacency scale for equivalent sample radii (2)\n"
         "  --peak-max-link-angle d maximum neighbor link angle in degrees (10)\n"
         "  --adaptive-base-level n initial Shirley-Chiu grid level (4)\n"
@@ -2502,6 +2855,12 @@ void usage(FILE *stream)
         "                           local contrast convergence tolerance (0.05)\n"
         "  --adaptive-gradient-tolerance d\n"
         "                           normalized luminance-gradient tolerance (0.25)\n"
+        "  --boundary-rays n       radial boundary searches per peak (24)\n"
+        "  --boundary-bisections n threshold bisections per boundary ray (10)\n"
+        "  --boundary-max-solid-angle d\n"
+        "                           use boundary scaling only up to d sr (0.05; 0 unlimited)\n"
+        "  --boundary-allow-expansion\n"
+        "                           allow equal-solid-angle quadrature to expand a peak\n"
         "  --sun-disk-samples n     perfect-square incident disk samples (1)\n"
         "  --sample-seed n          deterministic BSDF sampling seed (0)\n"
         "  -i scene.oct             reject rays blocked before the window plane\n"
@@ -2510,6 +2869,10 @@ void usage(FILE *stream)
         "  --visibility-batch n     rays per rtrace call (65536)\n"
         "  --visibility-tolerance d hit-distance tolerance in scene units (0.001)\n"
         "  -b luminance             glare-source threshold in cd/m2 (2000)\n"
+        "  --query-directions file output unsquared luminance for world dx dy dz rows\n"
+        "                          (requires one view and one solar record)\n"
+        "  --query-annual           with --query-directions, stream sparse binary rows\n"
+        "  --query-shared           stream common window luminances and per-view masks\n"
         "  -vu x y z                global up vector used by windows and Guth index\n"
         "  -o file                  output matrix (default stdout)\n"
         "  -q                       suppress progress messages\n\n"
@@ -2572,7 +2935,30 @@ Options parse_options(int argc, char *argv[])
             options.adaptive_peak_cells = true;
             options.candidate_boundary_peaks = false;
             options.candidate_boundary_fallback = false;
-        } else if (argument == "--bsdf-samples")
+        } else if (argument == "--candidate-boundary-peaks") {
+            options.cluster_peaks = true;
+            options.adaptive_peak_cells = false;
+            options.candidate_boundary_peaks = true;
+            options.candidate_boundary_fallback = false;
+        } else if (argument == "--adaptive-boundary-fallback") {
+            options.cluster_peaks = true;
+            options.adaptive_peak_cells = true;
+            options.candidate_boundary_peaks = false;
+            options.candidate_boundary_fallback = true;
+        } else if (argument == "--importance-peak-clusters" ||
+                   argument == "--cluster-peaks") {
+            options.cluster_peaks = true;
+            options.adaptive_peak_cells = false;
+            options.candidate_boundary_peaks = false;
+            options.candidate_boundary_fallback = false;
+        } else if (argument == "--independent-peak-samples" ||
+                   argument == "--no-cluster-peaks") {
+            options.cluster_peaks = false;
+            options.adaptive_peak_cells = false;
+            options.candidate_boundary_peaks = false;
+            options.candidate_boundary_fallback = false;
+        }
+        else if (argument == "--bsdf-samples")
             options.samples = parse_nonnegative_int(
                 option_value(index, argc, argv, argument), "BSDF sample count");
         else if (argument == "--peak-cluster-factor")
@@ -2599,6 +2985,20 @@ Options parse_options(int argc, char *argv[])
             options.adaptive_gradient_tolerance = parse_nonnegative_double(
                 option_value(index, argc, argv, argument),
                 "adaptive gradient tolerance");
+        else if (argument == "--boundary-rays")
+            options.boundary_rays = parse_nonnegative_int(
+                option_value(index, argc, argv, argument),
+                "boundary ray count");
+        else if (argument == "--boundary-bisections")
+            options.boundary_bisections = parse_nonnegative_int(
+                option_value(index, argc, argv, argument),
+                "boundary bisection count");
+        else if (argument == "--boundary-max-solid-angle")
+            options.boundary_max_solid_angle = parse_nonnegative_double(
+                option_value(index, argc, argv, argument),
+                "boundary maximum solid angle");
+        else if (argument == "--boundary-allow-expansion")
+            options.boundary_allow_expansion = true;
         else if (argument == "--sun-disk-samples")
             options.sun_disk_samples = parse_nonnegative_int(
                 option_value(index, argc, argv, argument),
@@ -2626,11 +3026,22 @@ Options parse_options(int argc, char *argv[])
             options.threshold = parse_nonnegative_double(
                 option_value(index, argc, argv, argument),
                 "luminance threshold");
+        else if (argument == "--query-directions")
+            options.query_directions_path =
+                option_value(index, argc, argv, argument);
+        else if (argument == "--query-annual")
+            options.query_annual = true;
+        else if (argument == "--query-shared")
+            options.query_shared = true;
         else if (argument == "-vu") {
             for (int c = 0; c < 3; ++c)
                 options.up[c] = parse_finite_double(
                     option_value(index, argc, argv, argument), "up vector");
-        } else if (argument == "-o" || argument == "--output")
+        } else if (argument == "--cross-term-output")
+            options.cross_term_path = option_value(index, argc, argv, argument);
+        else if (argument == "--peak-sample-output")
+            options.peak_sample_path = option_value(index, argc, argv, argument);
+        else if (argument == "-o" || argument == "--output")
             options.output_path = option_value(index, argc, argv, argument);
         else
             throw std::runtime_error("unknown option '" + argument + "'");
@@ -2745,6 +3156,52 @@ int main(int argc, char *argv[])
         const std::vector<Viewpoint> views = load_views(options.views_path);
         validate_options(options, views);
         const std::vector<Sun> suns = load_suns(options.suns_path);
+        GlareCrossWriter cross;
+        GlareCrossWriter *cross_output = nullptr;
+        std::ofstream peak_stream;
+        std::ofstream *peak_output = nullptr;
+        if (!options.peak_sample_path.empty()) {
+            if (!options.cluster_peaks || !options.query_directions_path.empty())
+                throw std::runtime_error("peak sample output requires clustered contrast mode");
+            if (options.peak_sample_path == options.output_path ||
+                    options.peak_sample_path == options.cross_term_path)
+                throw std::runtime_error("peak sample output must use a separate file");
+            if (views.size() > UINT32_MAX || suns.size() > UINT32_MAX)
+                throw std::runtime_error("peak sample dimensions exceed format limits");
+            peak_stream.exceptions(std::ios::failbit | std::ios::badbit);
+            peak_stream.open(options.peak_sample_path, std::ios::binary);
+            const uint32_t header[] = {0x45475031u, static_cast<uint32_t>(views.size()),
+                static_cast<uint32_t>(suns.size()), sizeof(PeakSampleRecord)};
+            peak_stream.write(reinterpret_cast<const char *>(header), sizeof(header));
+            peak_output = &peak_stream;
+        }
+        if (!options.cross_term_path.empty()) {
+            if (!options.cluster_peaks || !options.query_directions_path.empty())
+                throw std::runtime_error("cross-term output requires clustered contrast mode");
+            if (options.cross_term_path == options.output_path)
+                throw std::runtime_error("cross-term output must use a separate file");
+            cross.open(options.cross_term_path, views.size(), suns.size());
+            cross_output = &cross;
+        }
+        if ((options.query_annual || options.query_shared) && options.query_directions_path.empty())
+            throw std::runtime_error("annual and shared queries require --query-directions");
+        if (options.query_annual && options.query_shared)
+            throw std::runtime_error("--query-annual and --query-shared are mutually exclusive");
+        if (!options.query_directions_path.empty()) {
+            if (!options.query_shared &&
+                    (views.size() != 1 || (!options.query_annual && suns.size() != 1)))
+                throw std::runtime_error("direction queries require one view; without --query-annual they require one solar record");
+            if (options.query_shared)
+                query_shared_luminance(options, views, suns);
+            else if (options.query_annual)
+                query_annual_luminance(options, views[0], suns);
+            else
+                query_directional_luminance(options, views[0], suns[0]);
+            SDfreeCache(NULL);
+            if (nobjects > 0)
+                freeobjects(0, nobjects);
+            return 0;
+        }
         std::vector<double> contrast(views.size()*suns.size(), 0.0);
         std::vector<PendingContribution> pending;
         pending.reserve(static_cast<std::size_t>(options.visibility_batch));
@@ -2823,7 +3280,8 @@ int main(int argc, char *argv[])
                         static_cast<std::size_t>(options.visibility_batch)) {
                 flush_visibility(options, pending, contrast, &peak_samples);
                 clustered_sources += accumulate_peak_clusters(
-                    options, peak_samples, views, suns.size(), contrast);
+                    options, peak_samples, views, suns.size(), contrast, cross_output,
+                    peak_output);
                 peak_samples.clear();
             }
             ++completed;
@@ -2836,7 +3294,8 @@ int main(int argc, char *argv[])
                          options.cluster_peaks ? &peak_samples : NULL);
         if (options.cluster_peaks) {
             clustered_sources += accumulate_peak_clusters(
-                options, peak_samples, views, suns.size(), contrast);
+                options, peak_samples, views, suns.size(), contrast, cross_output,
+                peak_output);
             if (!options.quiet)
                 std::fprintf(stderr, "%s: accumulated %lu clustered sources\n",
                     progname, static_cast<unsigned long>(clustered_sources));
@@ -2894,6 +3353,9 @@ int main(int argc, char *argv[])
                     boundary_statistics.solid_angle_bins[4]),
                 static_cast<unsigned long>(
                     boundary_statistics.solid_angle_bins[5]));
+        cross.close();
+        if (peak_output)
+            peak_stream.close();
         write_matrix(options, contrast, views.size(), suns.size(), argc, argv);
         SDfreeCache(NULL);
         if (nobjects > 0)

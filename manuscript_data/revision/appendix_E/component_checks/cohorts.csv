@@ -1,0 +1,6 @@
+case,dataset,n,retained,jones_overlap,reference_near_cap,reference_below_formula_floor,EIGCM_near_cap,EIGCM_below_formula_floor,Jones_near_cap,Jones_below_formula_floor,Raytraverse_near_cap,Raytraverse_below_formula_floor
+C1,annual,8786,7835,7792,389,0,410,0,232,392,411,0
+C2,annual,8769,7845,7838,454,0,469,0,432,392,487,0
+C2,multiview,18720,17972,17939,634,0,653,0,636,16,564,0
+C3,annual,8786,8394,8394,0,0,0,0,0,392,0,0
+C4,annual,8786,7843,7797,386,0,401,0,235,392,409,0

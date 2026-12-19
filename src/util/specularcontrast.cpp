@@ -16,6 +16,7 @@ static const char RCSid[] = "$Id$";
 #include "rtio.h"
 #include "resolu.h"
 #include "specularcontrast_options.h"
+#include "glarecross.h"
 #include "standard.h"
 
 #ifdef SPECULARCONTRIB_BUILTIN_RCONTRIB
@@ -101,6 +102,7 @@ struct RoughSourceAccumulator {
     double solid_angle = 0.0;
     double luminance_solid_angle = 0.0;
     Vec3 direction_moment = {{0.0, 0.0, 0.0}};
+    std::vector<std::pair<Vec3, double> > cross_samples;
 };
 
 const std::size_t kAllViews = std::numeric_limits<std::size_t>::max();
@@ -316,7 +318,7 @@ void append_sourced_normal(ReflectionData &reflections, const Vec3 &candidate,
 }
 
 ReflectionData load_normals(const std::string &path,
-                            double tolerance_degrees)
+                            double tolerance_degrees, bool allow_empty = false)
 {
     std::ifstream input(path.c_str());
     if (!input)
@@ -391,7 +393,7 @@ ReflectionData load_normals(const std::string &path,
                               have_source ? &source : NULL,
                               cosine_tolerance);
     }
-    if (reflections.first_order_normals.empty())
+    if (reflections.first_order_normals.empty() && !allow_empty)
         throw std::runtime_error("no mirror normals found in '" + path + "'");
     return reflections;
 }
@@ -1310,6 +1312,51 @@ void append_all_normal_pairs(ReflectionData &result,
             }
 }
 
+ReflectionData load_reflection_cache(const Options &options, std::size_t view_count)
+{
+    ReflectionData cached = load_normals(
+        options.cached_normals_path, options.normal_tolerance, true);
+    for (const auto &sources : cached.first_order_sources)
+        for (const NormalSource &source : sources)
+            if (source.view_index != kAllViews && source.view_index >= view_count)
+                throw std::runtime_error("reflection cache has an invalid 1R viewpoint index");
+    std::ifstream input(options.cached_paths_path);
+    if (!input)
+        throw std::runtime_error("cannot open ordered 2R reflection cache");
+    std::string line;
+    std::size_t line_number = 0;
+    while (std::getline(input, line)) {
+        ++line_number;
+        const std::string values = trim_comment(line);
+        if (values.empty())
+            continue;
+        std::istringstream record(values);
+        ReflectionPath2 path;
+        std::string extra;
+        if (!(record >> path.view_index
+                >> path.first_normal[0] >> path.first_normal[1] >> path.first_normal[2]
+                >> path.second_normal[0] >> path.second_normal[1] >> path.second_normal[2]
+                >> path.first_material >> path.second_material
+                >> path.first_modifier >> path.second_modifier
+                >> path.first_primitive >> path.second_primitive) ||
+                (record >> extra) || path.view_index >= view_count ||
+                !std::isfinite(norm(path.first_normal)) ||
+                !std::isfinite(norm(path.second_normal)) ||
+                norm(path.first_normal) <= kEpsilon || norm(path.second_normal) <= kEpsilon)
+            throw std::runtime_error(options.cached_paths_path + ":" +
+                std::to_string(line_number) + ": invalid ordered 2R cache record");
+        for (auto *label : {&path.first_material, &path.second_material,
+                &path.first_modifier, &path.second_modifier,
+                &path.first_primitive, &path.second_primitive})
+            if (*label == "-")
+                label->clear();
+        cached.second_order_paths.push_back(path);
+    }
+    if (input.bad())
+        throw std::runtime_error("error reading ordered 2R reflection cache");
+    return cached;
+}
+
 void save_normals(const std::string &path, const ReflectionData &reflections)
 {
     std::ofstream output(path.c_str());
@@ -2115,11 +2162,18 @@ void accumulate_candidate_outputs(
         for (int component = 0; component < 3; ++component)
             source.direction_moment[component] +=
                 weighted_luminance*candidate.direction[component];
+        if (options.cross_output)
+            source.cross_samples.emplace_back(candidate.direction, candidate.solid_angle);
     } else {
         contrast[output_index] +=
             luminance*luminance*candidate.solid_angle*
             options.visible_fraction/
             (candidate.position_index*candidate.position_index);
+        if (options.cross_output)
+            options.cross_output->add(candidate.view_index, candidate.time_index,
+                candidate.direction, 2*luminance*candidate.solid_angle*
+                options.visible_fraction/
+                (candidate.position_index*candidate.position_index));
     }
 }
 
@@ -2145,6 +2199,13 @@ void flush_rough_sources(
         contrast[view_index*nsteps+time_index] +=
             mean_luminance*mean_luminance*source.solid_angle*
             options.visible_fraction/(position_index*position_index);
+        if (options.cross_output) {
+            const double scale = 2*mean_luminance*options.visible_fraction/
+                (position_index*position_index);
+            for (const auto &sample : source.cross_samples)
+                options.cross_output->add(view_index, time_index,
+                    sample.first, scale*sample.second);
+        }
     }
 }
 
@@ -3781,7 +3842,7 @@ int main(int argc, char *argv[])
 #endif
     progname = fixargv0(argv[0]);
     try {
-        const Options options = parse_options(argc, argv);
+        Options options = parse_options(argc, argv);
         validate_options(options);
         const std::vector<Viewpoint> views = load_views(options.views_path);
         const Vec3 up = normalized(options.up, "view up vector");
@@ -3842,7 +3903,9 @@ int main(int argc, char *argv[])
                         "' cannot be both mirror and transparent");
 
         ReflectionData reflections;
-        if (!options.normals_path.empty()) {
+        if (!options.cached_normals_path.empty())
+            reflections = load_reflection_cache(options, views.size());
+        else if (!options.normals_path.empty()) {
             const ReflectionData loaded = load_normals(
                 options.normals_path, options.normal_tolerance);
             reflections = reflection_data_from_normals(
@@ -3919,6 +3982,11 @@ int main(int argc, char *argv[])
                                   reflections.second_order_paths);
 
         const std::vector<Sun> suns = load_suns(options.suns_path);
+        GlareCrossWriter cross;
+        if (!options.cross_term_path.empty()) {
+            cross.open(options.cross_term_path, views.size(), suns.size());
+            options.cross_output = &cross;
+        }
         std::vector<std::size_t> active_suns;
         for (std::size_t time = 0; time < suns.size(); ++time)
             if (suns[time].active)
@@ -4135,6 +4203,7 @@ int main(int argc, char *argv[])
                 };
             evaluate(active_suns);
         }
+        cross.close();
         write_matrix(options, contrast, views.size(), suns.size(), argc, argv);
         write_mirror_illuminance_matrix(
             options, mirror_illuminance, views.size(), suns.size(),

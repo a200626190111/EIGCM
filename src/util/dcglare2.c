@@ -202,6 +202,9 @@ main(int argc, char *argv[])
 	char	*window_rad_path = NULL;
 	char	*visible_sun_path = NULL;
 	char	*specular_contrast_path = NULL;
+	const char **cross_paths = NULL;
+	int	ncross = 0;
+	int	contrast_index_output = 0;
 	char	*suns_rad_path = NULL;
 	WINDOW_GROUP_SPEC *window_groups = NULL;
 	WINDOW_GROUP_SPEC *current_group = NULL;
@@ -382,10 +385,34 @@ main(int argc, char *argv[])
 					current_group->direct_low_path = argv[++a];
 				else
 					direct_low_path = argv[++a];
+			} else if (!strcmp(argv[a], "-wVFineResidual") ||
+					!strcmp(argv[a], "-wVResidualMF6")) {
+				if (current_group)
+					current_group->fine_residual_view_path = argv[++a];
+				else
+					fine_residual_view_path = argv[++a];
+			} else if (!strcmp(argv[a], "-wTDSFineResidual") ||
+					!strcmp(argv[a], "-wTDSResidualMF6")) {
+				if (current_group)
+					current_group->fine_residual_path = argv[++a];
+				else
+					fine_residual_path = argv[++a];
 			} else if (!strcmp(argv[a], "-wVisibleSun")) {
 				visible_sun_path = argv[++a];
 			} else if (!strcmp(argv[a], "-wSpecularContrast")) {
 				specular_contrast_path = argv[++a];
+			} else if (!strcmp(argv[a], "-wContrastIndex")) {
+				contrast_index_output = 1;
+			} else if (!strcmp(argv[a], "-wCrossTermSamples")) {
+				const char **paths;
+				if (++a >= argc)
+					goto userr;
+				paths = (const char **)realloc(cross_paths,
+						(ncross + 1)*sizeof(*paths));
+				if (!paths)
+					goto userr;
+				cross_paths = paths;
+				cross_paths[ncross++] = argv[a];
 			} else if (!strcmp(argv[a], "-wr")) {
 				if (current_group)
 					goto userr;
@@ -408,6 +435,10 @@ main(int argc, char *argv[])
 			direct_low_view_path || direct_low_path ||
 			fine_residual_view_path || fine_residual_path ||
 			nwindow_groups;
+	if (ncross && (!replacement_mode || !specular_contrast_path))
+		goto userr;
+	if (contrast_index_output && (!replacement_mode || dgp_limit >= 0))
+		goto userr;
 	if (replacement_mode) {
 		if (nwindow_groups) {
 			if (view_low_total_path || tds_low_total_path ||
@@ -673,11 +704,12 @@ main(int argc, char *argv[])
 									(!wg->v_residual || !wg->tds_residual));
 						}
 						if (!load_failed)
-							dgp_values = cm_glare_reinhart_groups(loaded,
+							dgp_values = cm_glare_reinhart_groups_cross(loaded,
 									nwindow_groups, rmtx, visible_sun,
 									specular_contrast, suns, nsuns,
 									occupancy, dgp_limit, dgp_threshold,
-									views, vdir, vup);
+									views, vdir, vup, cross_paths, ncross,
+									contrast_index_output);
 						if (loaded) {
 							for (i = 0; i < nwindow_groups; i++) {
 								if (i > 0) {
@@ -712,13 +744,19 @@ main(int argc, char *argv[])
 					global_load_failed |= !tds2 || !v2mat;
 					global_load_failed |= fine_residual_path &&
 							(!tdsres || !vres);
-					if (!global_load_failed)
-						dgp_values = cm_glare_reinhart_replace(Vmat, cmtx,
-								v2mat, tds2, vres, tdsres,
+					if (!global_load_failed) {
+						CM_WINDOW_GROUP group;
+						group.v1 = Vmat; group.tds1 = cmtx;
+						group.v2 = v2mat; group.tds2 = tds2;
+						group.v_residual = vres; group.tds_residual = tdsres;
+						VCOPY(group.wdir, wdir);
+						dgp_values = cm_glare_reinhart_groups_cross(&group, 1,
 								rmtx, visible_sun,
 								specular_contrast, suns, nsuns,
 								occupancy, dgp_limit, dgp_threshold,
-								views, vdir, vup, wdir);
+								views, vdir, vup, cross_paths, ncross,
+								contrast_index_output);
+					}
 					cm_free(v2mat);
 					cm_free(tds2);
 					cm_free(vres);
@@ -825,6 +863,7 @@ main(int argc, char *argv[])
 	cm_free(cmtx);
 #ifdef DC_GLARE
 	free(window_groups);
+	free(cross_paths);
 #endif
 	return(0);
 userr:
@@ -833,13 +872,16 @@ userr:
 		progname);
 	fprintf(stderr, "   or: %s [-n nsteps][-i{f|d|h}][-o{f|d}][-l limit][-b threshold][-wr window.rad][{-sf occupancy|-ss start -se end}]{-vf views [-vi{f|d}]|-vd x y z}[-vu x y z] DCdirect Vspec Tbsdf Dmat.dat [skyf]\n",
 		progname);
-	fprintf(stderr, "   or: %s [-n nsteps][-i{f|d|h}][-o{f|d}][-l limit][-b threshold][-wr window.rad] -wVTotal Vtotal -wTDSTotal TDStotal -wVDirect Vdirect -wTDSDirect TDSdirect [-wVisibleSun visible_sun.mtx -suns suns.rad] [-wSpecularContrast specular_contrast.mtx] [{-sf occupancy|-ss start -se end}]{-vf views [-vi{f|d}]|-vd x y z}[-vu x y z] Ev\n",
+	fprintf(stderr, "   or: %s [-n nsteps][-i{f|d|h}][-o{f|d}][-l limit][-b threshold][-wr window.rad] -wVTotal Vtotal -wTDSTotal TDStotal -wVDirect Vdirect -wTDSDirect TDSdirect [-wVFineResidual Vresidual -wTDSFineResidual TDSresidual] [-wVisibleSun visible_sun.mtx -suns suns.rad] [-wSpecularContrast specular_contrast.mtx] [{-sf occupancy|-ss start -se end}]{-vf views [-vi{f|d}]|-vd x y z}[-vu x y z] Ev\n",
 		progname);
-	fprintf(stderr, "   or: %s [common options] {-wgroup {window.rad|-} -wVTotal Vtotal -wTDSTotal TDStotal -wVDirect Vdirect -wTDSDirect TDSdirect}... [-wVisibleSun visible_sun.mtx -suns suns.rad] [-wSpecularContrast specular_contrast.mtx] Ev\n",
+	fprintf(stderr, "   or: %s [common options] {-wgroup {window.rad|-} -wVTotal Vtotal -wTDSTotal TDStotal -wVDirect Vdirect -wTDSDirect TDSdirect [-wVFineResidual Vresidual -wTDSFineResidual TDSresidual]}... [-wVisibleSun visible_sun.mtx -suns suns.rad] [-wSpecularContrast specular_contrast.mtx] Ev\n",
 		progname);
-	fprintf(stderr, "       Each -wgroup starts an independent Reinhart window-direction hemisphere. '-' uses the default global -Y apex.\n");
+	fprintf(stderr, "       Each -wgroup starts an independent Reinhart window-direction hemisphere. The optional fine-residual pair adds a higher-MF sun-driven matrix after an energy-conserving projected-solid-angle upsample of Vtotal*TDS - Vdirect*TDSdirect. '-' uses the default global -Y apex.\n");
 	fprintf(stderr, "       -wVisibleSun and -wSpecularContrast are global matrices and are added once per viewpoint and time step. The specular-contrast matrix must have NCOMP=1.\n");
+	fprintf(stderr, "       With -wSpecularContrast, repeat -wCrossTermSamples file for each included directional estimator.\n");
+	fprintf(stderr, "       Use -wContrastIndex for hourly Z=log10(1+G/Ev^1.87) instead of DGP in window mode.\n");
 	free(window_groups);
+	free(cross_paths);
 #else
 	fprintf(stderr, "Usage: %s [-n nsteps][-o ospec][-i{f|d|h}][-o{f|d}] DCspec [skyf]\n",
 				progname);

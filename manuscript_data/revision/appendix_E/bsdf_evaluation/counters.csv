@@ -1,0 +1,4 @@
+samples,window_groups,active_suns,adaptive_reconstructions,importance_sample_fallbacks,clustered_sources,nonzero_tt_hours,measured_mean_annual_peak_stage_s
+64,2,1990,1284,1086,2456,1259,7.8309999999999995
+256,2,1990,482,1891,2506,1276,5.983666666666667
+1024,2,1990,66,2307,2546,1310,7.553999999999999

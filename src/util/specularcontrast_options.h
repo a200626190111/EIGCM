@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+class GlareCrossWriter;
+
 namespace specularcontrast {
 
 typedef std::array<double, 3> Vec3;
@@ -35,9 +37,13 @@ struct Options {
     std::string nonspec_octree;
     std::string reflection_octree;
     std::string output_path;
+    std::string cross_term_path;
+    GlareCrossWriter *cross_output = nullptr;
     std::string mirror_illuminance_output_path;
     std::string save_normals_path;
     std::string save_paths_path;
+    std::string cached_normals_path;
+    std::string cached_paths_path;
     std::string oconv = "oconv";
     std::string rcontrib;
     std::string rtrace = "rtrace";

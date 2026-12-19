@@ -28,6 +28,7 @@
 
 #include "rtmath.h"
 #include "cmglare2.h"
+#include "glarecross.h"
 #include <ctype.h>
 
 #define LUMINOUS_EFFICACY	179	/* lumens per Watt */
@@ -1105,10 +1106,113 @@ cm_glare_reinhart_groups(const CM_WINDOW_GROUP *groups, const int ngroups,
 	const double dgp_threshold, const FVECT *views, const FVECT dir,
 	const FVECT up)
 {
+	return cm_glare_reinhart_groups_cross(groups, ngroups, evmx, visible_sun,
+			specular_contrast, suns, nsuns, occupied, dgp_limit,
+			dgp_threshold, views, dir, up, NULL, 0, 0);
+}
+
+static double
+directional_window_residual(const CM_WINDOW_GROUP_STATE *state,
+	int p, int t, const FVECT direction, const FVECT view)
+{
+	const CM_WINDOW_GROUP *wg = state->group;
+	const ReinhartWin *win = state->high ? state->high : state->low;
+	const int c = get_win_direction_patch(win, direction, wg->wdir);
+	const RREAL *center;
+	double denom, flux;
+	int k;
+
+	if (c < 0)
+		return 0.0;
+	center = state->high ? state->high_patch_dir[c] : state->low_patch_dir[c];
+	denom = get_win_patch_solid_angle(win, c) * DOT(view, center);
+	if (denom <= FTINY)
+		return 0.0;
+	if (!state->high)
+		return (get_luminous_product(wg->v1, p, c, wg->tds1, c, t) -
+			get_luminous_product(wg->v2, p, c, wg->tds2, c, t))/denom;
+
+	flux = get_luminous_product(wg->v_residual, p, c, wg->tds_residual, c, t);
+	for (k = state->upsample_offset[c]; k < state->upsample_offset[c+1]; k++) {
+		const int low = state->upsample_low_patch[k];
+		flux += state->upsample_weight[k] *
+			(get_luminous_product(wg->v1, p, low, wg->tds1, low, t) -
+			 get_luminous_product(wg->v2, p, low, wg->tds2, low, t));
+	}
+	return flux/denom;
+}
+
+static int
+load_glare_cross(const char *path, double *cross, const CMATRIX *evmx,
+	const int *occupied, const CM_WINDOW_GROUP_STATE *states, int ngroups,
+	const FVECT *views, const FVECT dir)
+{
+	FILE *fp = fopen(path, "rb");
+	GLARE_CROSS_HEADER header;
+	GLARE_CROSS_SAMPLE sample;
+	size_t n;
+
+	if (!fp) {
+		fprintf(stderr, "%s: cannot open cross-term file %s\n", progname, path);
+		return 0;
+	}
+	if (fread(&header, sizeof(header), 1, fp) != 1 ||
+			header.magic != GLARE_CROSS_MAGIC ||
+			header.nviews != (uint32_t)evmx->nrows ||
+			header.nsteps != (uint32_t)evmx->ncols)
+		goto invalid;
+	while ((n = fread(&sample, 1, sizeof(sample), fp)) == sizeof(sample)) {
+		const unsigned int p = sample.view, t = sample.time;
+		const double *d = sample.direction;
+		FVECT direction;
+		double residual = 0.0;
+		int g;
+
+		if (p >= header.nviews || t >= header.nsteps ||
+				!isfinite(sample.weight) || sample.weight < 0 ||
+				!isfinite(d[0]) || !isfinite(d[1]) || !isfinite(d[2]) ||
+				fabs(DOT(d, d) - 1.0) > 1e-4)
+			goto invalid;
+		if (!occupied[t])
+			continue;
+		VCOPY(direction, d);
+		for (g = 0; g < ngroups; g++)
+			residual += directional_window_residual(&states[g], p, t,
+					direction, views ? views[p] : dir);
+		if (!isfinite(residual))
+			goto invalid;
+		/* The residual need not clear the source-detection threshold. */
+		if (residual > 0.0) {
+			const size_t index = (size_t)p*header.nsteps + t;
+			cross[index] += sample.weight * residual;
+			if (!isfinite(cross[index]))
+				goto invalid;
+		}
+	}
+	if (n != 0 || ferror(fp))
+		goto invalid;
+	fclose(fp);
+	return 1;
+invalid:
+	fprintf(stderr, "%s: invalid cross-term data in %s\n", progname, path);
+	fclose(fp);
+	return 0;
+}
+
+float*
+cm_glare_reinhart_groups_cross(const CM_WINDOW_GROUP *groups, const int ngroups,
+	const CMATRIX *evmx, const CMATRIX *visible_sun,
+	const CMATRIX *specular_contrast, const CM_SUN *suns,
+	const int nsuns, const int *occupied, const double dgp_limit,
+	const double dgp_threshold, const FVECT *views, const FVECT dir,
+	const FVECT up, const char *const *cross_paths, int ncross,
+	int contrast_index_output)
+{
 	int		p, t, c, g;
 	const int	hourly_output = dgp_limit < 0;
 	const int	have_suns = (suns != NULL) && (nsuns > 0);
 	float		*dgp_list = NULL;
+	double		*cross = NULL;
 	CM_WINDOW_GROUP_STATE *states = NULL;
 	double		ev_max = -1;
 	FVECT		vdir;
@@ -1224,6 +1328,16 @@ cm_glare_reinhart_groups(const CM_WINDOW_GROUP *groups, const int ngroups,
 				goto fail;
 		}
 	}
+	if (ncross) {
+		cross = (double *)calloc((size_t)evmx->nrows*evmx->ncols,
+				sizeof(double));
+		if (!cross)
+			goto memerr;
+		for (c = 0; c < ncross; c++)
+			if (!load_glare_cross(cross_paths[c], cross, evmx, occupied,
+					states, ngroups, views, dir))
+				goto fail;
+	}
 	dgp_list = (float*)malloc(evmx->nrows *
 			(hourly_output ? evmx->ncols : 1) * sizeof(float));
 	if (!dgp_list)
@@ -1250,7 +1364,7 @@ cm_glare_reinhart_groups(const CM_WINDOW_GROUP *groups, const int ngroups,
 			{
 				const double illum = get_vertical_illuminance(evmx, p, t);
 				const double illum_safe = (illum > 1e-6) ? illum : 1e-6;
-				double sum = 0.0;
+				double sum = cross ? cross[(size_t)p*evmx->ncols+t] : 0.0;
 				double Esun = 0.0, cos_sun = 0.0;
 				int use_sun_term = 0;
 
@@ -1350,13 +1464,12 @@ cm_glare_reinhart_groups(const CM_WINDOW_GROUP *groups, const int ngroups,
 					}
 				}
 				{
-					double eDGPs = 5.87e-5 * illum_safe +
-						0.092 * log10(1 + sum /
-						pow(illum_safe, 1.87)) + 0.159;
+					const double z = log10(1 + sum / pow(illum_safe, 1.87));
+					double eDGPs = 5.87e-5 * illum_safe + 0.092 * z + 0.159;
 					if (eDGPs > 1.0)
 						eDGPs = 1.0;
 					if (hourly_output)
-						dgp_list[p * evmx->ncols + t] = (float)eDGPs;
+						dgp_list[p * evmx->ncols + t] = (float)(contrast_index_output ? z : eDGPs);
 					else if (eDGPs >= dgp_limit)
 						glare_hours++;
 				}
@@ -1369,6 +1482,7 @@ cm_glare_reinhart_groups(const CM_WINDOW_GROUP *groups, const int ngroups,
 	for (g = 0; g < ngroups; g++)
 		free_window_group_state(&states[g]);
 	free(states);
+	free(cross);
 	return(dgp_list);
 memerr:
 	fprintf(stderr, "%s: out of memory in cm_glare_reinhart_groups()\n",
@@ -1379,6 +1493,7 @@ fail:
 			free_window_group_state(&states[g]);
 	}
 	free(states);
+	free(cross);
 	free(dgp_list);
 	return(NULL);
 }

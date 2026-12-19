@@ -113,6 +113,26 @@ open_black_materials = {root}/black.rad
         self.assertEqual(detection.normal_reference, "nearest viewpoint")
         self.assertEqual(detection.normal_reference_count, 2)
 
+    def test_cross_term_files_match_active_estimators(self):
+        temp, config = self.make_case(tensor=True)
+        self.addCleanup(temp.cleanup)
+        for enabled in (True, False):
+            settings = es.Settings(str(config), ["dcglare2.cross_terms=" + str(enabled)])
+            plan = es.build_plan(settings)
+            evaluation = next(step for step in plan.steps if step.step_id == "dcglare2")
+            files = []
+            for step in plan.steps:
+                if step.step_id in {"directlobecontrast", "specularcontrast", "ttsuncontrast"}:
+                    samples = [path for path in step.outputs if path.endswith(".cross")]
+                    self.assertEqual(len(samples), int(enabled))
+                    self.assertEqual("--cross-term-output" in step.command, enabled)
+                    files.extend(samples)
+            self.assertEqual(len(files), 3 if enabled else 0)
+            self.assertEqual(evaluation.command.count("-wCrossTermSamples"), len(files))
+            self.assertEqual([p for p in evaluation.inputs if p.endswith(".cross")], files)
+            for path in files:
+                self.assertIn(es.q(path), evaluation.command)
+
     def test_viewpoint_parser_accepts_numeric_and_radiance_view_lines(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

@@ -1,0 +1,106 @@
+method,setting,repetition,stage,wall_s,fraction_of_total
+dcglare,MF1,1,sky_matrix,1.019,0.06348118614502865
+dcglare,MF1,1,octree,0.185,0.011525043608273113
+dcglare,MF1,1,dc_direct,3.338,0.20794916521305756
+dcglare,MF1,1,dc_total,11.337,0.7062671318215799
+dcglare,MF1,1,dcglare,0.098,0.006105158235733865
+dcglare,MF1,1,diagnostic_Ev_export,0.067,0.004173934712185398
+dcglare,MF1,2,sky_matrix,1.013,0.0664175190138998
+dcglare,MF1,2,octree,0.189,0.012391817466561763
+dcglare,MF1,2,dc_direct,2.873,0.18836873852609495
+dcglare,MF1,2,dc_total,11.013,0.7220692368214005
+dcglare,MF1,2,dcglare,0.092,0.006031995803829006
+dcglare,MF1,2,diagnostic_Ev_export,0.066,0.004327301337529505
+dcglare,MF1,3,sky_matrix,1.005,0.0644272068722354
+dcglare,MF1,3,octree,0.185,0.011859734598371691
+dcglare,MF1,3,dc_direct,2.881,0.1846913263670748
+dcglare,MF1,3,dc_total,11.362,0.728380024360536
+dcglare,MF1,3,dcglare,0.094,0.006026027309442913
+dcglare,MF1,3,diagnostic_Ev_export,0.067,0.004295147124815693
+EIGCM,64 outgoing samples,1,octree_background,0.303,0.006364877638903477
+EIGCM,64 outgoing samples,1,vertical_illuminance,32.043,0.6731015649616637
+EIGCM,64 outgoing samples,1,view_matrices,3.264,0.06856422644680181
+EIGCM,64 outgoing samples,1,solar_octree,0.247,0.005188530616531877
+EIGCM,64 outgoing samples,1,bsdf_peak_contrast,7.98,0.16762945068795296
+EIGCM,64 outgoing samples,1,scene_specular_contrast,2.308,0.04848230227917236
+EIGCM,64 outgoing samples,1,dcglare,1.453,0.0305220039911774
+EIGCM,64 outgoing samples,2,octree_background,0.288,0.006102082759497425
+EIGCM,64 outgoing samples,2,vertical_illuminance,31.974,0.6774583130283705
+EIGCM,64 outgoing samples,2,view_matrices,3.226,0.06835180202131491
+EIGCM,64 outgoing samples,2,solar_octree,0.238,0.0050426933915291225
+EIGCM,64 outgoing samples,2,bsdf_peak_contrast,7.784,0.1649257368053054
+EIGCM,64 outgoing samples,2,scene_specular_contrast,2.277,0.04824459181727652
+EIGCM,64 outgoing samples,2,dcglare,1.402,0.029705277877831216
+EIGCM,64 outgoing samples,3,octree_background,0.284,0.0060844973862370375
+EIGCM,64 outgoing samples,3,vertical_illuminance,31.525,0.6754006341588824
+EIGCM,64 outgoing samples,3,view_matrices,3.169,0.067893564144314
+EIGCM,64 outgoing samples,3,solar_octree,0.237,0.00507755591738795
+EIGCM,64 outgoing samples,3,bsdf_peak_contrast,7.729,0.16558831090924672
+EIGCM,64 outgoing samples,3,scene_specular_contrast,2.291,0.04908304053475019
+EIGCM,64 outgoing samples,3,dcglare,1.435,0.030743851229754048
+EIGCM,256 outgoing samples,1,octree_background,0.287,0.006420581655480984
+EIGCM,256 outgoing samples,1,vertical_illuminance,31.654,0.7081431767337807
+EIGCM,256 outgoing samples,1,view_matrices,3.242,0.07252796420581654
+EIGCM,256 outgoing samples,1,solar_octree,0.241,0.005391498881431767
+EIGCM,256 outgoing samples,1,bsdf_peak_contrast,6.046,0.1352572706935123
+EIGCM,256 outgoing samples,1,scene_specular_contrast,2.29,0.05123042505592841
+EIGCM,256 outgoing samples,1,dcglare,0.931,0.02082774049217002
+EIGCM,256 outgoing samples,2,octree_background,0.283,0.006385955411138188
+EIGCM,256 outgoing samples,2,vertical_illuminance,31.371,0.7078933116707283
+EIGCM,256 outgoing samples,2,view_matrices,3.258,0.07351746547522339
+EIGCM,256 outgoing samples,2,solar_octree,0.245,0.005528477299395252
+EIGCM,256 outgoing samples,2,bsdf_peak_contrast,5.928,0.13376658543189818
+EIGCM,256 outgoing samples,2,scene_specular_contrast,2.285,0.051561512771910824
+EIGCM,256 outgoing samples,2,dcglare,0.936,0.021121039805036556
+EIGCM,256 outgoing samples,3,octree_background,0.282,0.006417550407355149
+EIGCM,256 outgoing samples,3,vertical_illuminance,31.035,0.7062719038732875
+EIGCM,256 outgoing samples,3,view_matrices,3.158,0.07186746165399845
+EIGCM,256 outgoing samples,3,solar_octree,0.24,0.0054617450275362975
+EIGCM,256 outgoing samples,3,bsdf_peak_contrast,5.977,0.1360202084566019
+EIGCM,256 outgoing samples,3,scene_specular_contrast,2.269,0.051636247781166086
+EIGCM,256 outgoing samples,3,dcglare,0.974,0.022165581903418143
+EIGCM,1024 outgoing samples,1,octree_background,0.288,0.006270548019769643
+EIGCM,1024 outgoing samples,1,vertical_illuminance,31.288,0.6812253695921966
+EIGCM,1024 outgoing samples,1,view_matrices,3.181,0.06925907378780291
+EIGCM,1024 outgoing samples,1,solar_octree,0.246,0.0053560931002199046
+EIGCM,1024 outgoing samples,1,bsdf_peak_contrast,7.553,0.16444947636569487
+EIGCM,1024 outgoing samples,1,scene_specular_contrast,2.272,0.04946765660040497
+EIGCM,1024 outgoing samples,1,dcglare,1.093,0.02379760064447299
+EIGCM,1024 outgoing samples,2,octree_background,0.288,0.0061478034410622035
+EIGCM,1024 outgoing samples,2,vertical_illuminance,32.202,0.6874012722537677
+EIGCM,1024 outgoing samples,2,view_matrices,3.18,0.06788199632839517
+EIGCM,1024 outgoing samples,2,solar_octree,0.247,0.005272595312299877
+EIGCM,1024 outgoing samples,2,bsdf_peak_contrast,7.52,0.16052597873884644
+EIGCM,1024 outgoing samples,2,scene_specular_contrast,2.301,0.049118387909319904
+EIGCM,1024 outgoing samples,2,dcglare,1.1,0.023481193698501476
+EIGCM,1024 outgoing samples,3,octree_background,0.285,0.006149663386846193
+EIGCM,1024 outgoing samples,3,vertical_illuminance,31.649,0.6829147246677024
+EIGCM,1024 outgoing samples,3,view_matrices,3.217,0.06941567408941826
+EIGCM,1024 outgoing samples,3,solar_octree,0.238,0.005135508372173313
+EIGCM,1024 outgoing samples,3,bsdf_peak_contrast,7.589,0.16375366822026585
+EIGCM,1024 outgoing samples,3,scene_specular_contrast,2.264,0.048852062834455375
+EIGCM,1024 outgoing samples,3,dcglare,1.093,0.02358449853271189
+Raytraverse,"sunres 9, srcnlev 2",1,scene,1.0790506810008083,0.002153727652915928
+Raytraverse,"sunres 9, srcnlev 2",1,skyrun,86.2225535460002,0.1720956217782192
+Raytraverse,"sunres 9, srcnlev 2",1,sunrun,397.2670024379986,0.792923765126743
+Raytraverse,"sunres 9, srcnlev 2",1,evaluate,16.44674205999945,0.032826820647703904
+Raytraverse,"sunres 9, srcnlev 2",2,scene,1.0869881079997867,0.001730899128702337
+Raytraverse,"sunres 9, srcnlev 2",2,skyrun,97.75166984099997,0.1556578944256661
+Raytraverse,"sunres 9, srcnlev 2",2,sunrun,512.2791389840022,0.8157435291094893
+Raytraverse,"sunres 9, srcnlev 2",2,evaluate,16.872576081997977,0.0268675683058162
+Raytraverse,"sunres 18, srcnlev 2",1,scene,1.162357103999966,0.0011014771317886874
+Raytraverse,"sunres 18, srcnlev 2",1,skyrun,87.48743630200079,0.08290516750304656
+Raytraverse,"sunres 18, srcnlev 2",1,sunrun,950.1394516500004,0.9003746562921588
+Raytraverse,"sunres 18, srcnlev 2",1,evaluate,16.481906668001102,0.015618645268828868
+Raytraverse,"sunres 18, srcnlev 2",2,scene,1.13123688700216,0.0010454675828111047
+Raytraverse,"sunres 18, srcnlev 2",2,skyrun,86.47809178399984,0.07992140516486052
+Raytraverse,"sunres 18, srcnlev 2",2,sunrun,977.5262616129985,0.9034111507548158
+Raytraverse,"sunres 18, srcnlev 2",2,evaluate,16.903539578001073,0.015621929294046152
+Raytraverse,"sunres 18, srcnlev 3",1,scene,1.0937424639996607,0.0009853736888796782
+Raytraverse,"sunres 18, srcnlev 3",1,skyrun,89.87616608700046,0.08097117213100885
+Raytraverse,"sunres 18, srcnlev 3",1,sunrun,1001.7456973669996,0.9024920268014505
+Raytraverse,"sunres 18, srcnlev 3",1,evaluate,17.261720058999344,0.015551416655017792
+Raytraverse,"sunres 18, srcnlev 3",2,scene,1.0920234139994136,0.001009641374657808
+Raytraverse,"sunres 18, srcnlev 3",2,skyrun,84.77503717199943,0.07837962443820845
+Raytraverse,"sunres 18, srcnlev 3",2,sunrun,977.9996889430004,0.9042195778046291
+Raytraverse,"sunres 18, srcnlev 3",2,evaluate,17.728567031997954,0.01639112729583756

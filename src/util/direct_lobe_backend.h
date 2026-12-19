@@ -20,7 +20,8 @@ struct DirectLobeSensor {
 
 enum DirectLobeTraceMode {
     DLT_DIRECT_LOBE,
-    DLT_STRAIGHT_SUN
+    DLT_STRAIGHT_SUN,
+    DLT_WINDOW_REPLACEMENT
 };
 
 class DirectLobeBackend {
@@ -30,6 +31,7 @@ public:
     ~DirectLobeBackend();
 
     void load_scene(const std::string &octree);
+    void set_window_mirrors(const std::vector<std::string> &materials);
     std::vector<float> trace(const std::vector<std::string> &modifiers,
                              const std::vector<DirectLobeRay> &rays,
                              DirectLobeTraceMode mode = DLT_DIRECT_LOBE);

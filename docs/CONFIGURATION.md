@@ -177,3 +177,5 @@ open_black_materials = ./materials_black.rad
 also accepts `tds_total` and `tds_direct`. Explicit group names replace
 automatically generated groups with the same name.
 
+
+The optional `[dcglare2]` setting `cross_terms` defaults to `true`. Set it to `false` to reproduce the scalar-only assembly. The [CLI reference](CLI_REFERENCE.md#residual-luminance-at-explicit-source-directions) describes the directional files.

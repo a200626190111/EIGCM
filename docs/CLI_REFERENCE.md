@@ -254,6 +254,18 @@ The result has one row per viewpoint and one column per solar record.
 | `--rcontrib-options "..."` | Additional rendering options. |
 | `-o FILE`, `-h`, `-q` | Output, header, and progress controls. |
 
+## Residual luminance at explicit source directions
+
+The scheduler uses the fixed-source correction by default. Each active
+directional estimator writes a sample file with `--cross-term-output`.
+The scalar matrices still supply the explicit source contributions to G.
+The final `dcglare2` command reads one `-wCrossTermSamples` file per
+included estimator. The files must match the matrix view and solar-column
+order. BSDF sample export requires clustered contrast mode. For a legacy
+scalar-only run, set `cross_terms = false` in `[dcglare2]`. See the
+[algorithm notes](../src/util/GLARECROSS.md) and
+[Appendix A command examples](../manuscript_data/revision/appendix_A/).
+
 ## Radiance commands scheduled by `eigcm`
 
 | Command | Role in the workflow |

@@ -1,0 +1,12 @@
+Scene,Side (px),Sources,Eᵥ (lx),G,DGP
+Half-obscured disk,800,1,274.58,1.924e+07,0.425799
+Half-obscured disk,1600,1,272.74,1.765e+07,0.422747
+Half-obscured disk,2400,1,272.12,1.713e+07,0.421685
+C1 reflection,1600,7,"6,264.63",3.867e+11,0.939555
+C1 reflection,2400,6,"5,930.30",3.546e+11,0.920569
+C1 reflection,3200,6,"5,718.82",3.324e+11,0.908286
+C2 transmission,400,5,"4,838.27",3.717e+08,0.598375
+C2 transmission,800,7,"4,863.64",3.756e+08,0.599895
+C2 transmission,1600,7,"4,897.55",3.804e+08,0.601870
+C3 transmitted disk,2400,1,105.84,4.693e+06,0.430715
+C3 transmitted disk,3200,1,96.62,8.489e+06,0.460642

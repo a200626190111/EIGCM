@@ -1,41 +1,31 @@
-# EIGCM manuscript source data
+# Source data for the revised EIGCM manuscript
 
-This package organizes the numerical data associated with the figures and tables in
-`EIGCM_manuscript_results_redesigned V1_corrected_DGM.docx`.
+The numerical files for the revised manuscript are in [revision/](revision/).
+Download the [data archive](EIGCM_manuscript_source_data.zip) or browse the
+[Excel index and summary tables](EIGCM_manuscript_data_summary.xlsx).
+The [inventory](revision/inventory.csv) gives file sizes, row counts and SHA-256 checksums.
+The ZIP contains the same revision files, this guide and the workbook.
 
-## Contents
+| Manuscript item | Files and scope |
+| --- | --- |
+| Figs. 6–9 | [Annual paired DGP predictions](revision/figures/) for two representative views in each of C1–C4. Blank fields denote unavailable predictions. |
+| Fig. 10 | [Two-view and multi-view errors](revision/figures/fig10_errors.csv). Panels a and b pool the hourly pairs in Figs. 6–9. Panels c and d use 520 position–direction combinations and 36 reference hours. |
+| Figs. 11–13 | [Event scores](revision/figures/fig11/), [RMSE by reference DGP](revision/figures/fig12/) and [RMSE by viewpoint](revision/figures/fig13/). |
+| Figs. 14–16 | [Contrast index and low-index diagnostics](revision/figures/fig14/), [C2 matched G, vertical eye illuminance and Z](revision/figures/fig15/) and [narrow-prism comparison](revision/figures/fig16/). The Fig. 15 cohort contains 5,046 matched pairs. Its G axis divides G by 10⁸. |
+| Figs. 17–18 | [Illuminance diagnostics](revision/figures/fig17/) and [stage and total wall times](revision/figures/fig18/). The Fig. 18 comparison uses the revision runs of EIGCM and the archived Raytraverse runs. |
+| Main tables | [Tables 1–5](revision/tables/) contain the values and labels as printed in the manuscript. |
+| Appendix A | [C1 and C2 shell examples](revision/appendix_A/). Set EIGCM_CASE_ROOT to the production case input directory and, for C1, EIGCM_TDS_ROOT to the directory containing the precomputed south and west TDS matrices. The scripts use the revised Radiance tools on PATH. The [bundled case configurations](../cases/) provide separate scheduler examples. |
+| Appendix C | [Sampling accuracy, repeated timings and the four parameter sweeps](revision/appendix_C/). For Fig. C.1a use figC1a_peak_accuracy.csv, normalized to the 1,024 × 1,024 explicit-BTDF quadrature. The exploratory narrow_peak_results.csv uses an earlier reference. Fig. C.1b uses the arithmetic mean of seven measured runs in bsdf_timing_means.csv. The C3 annual file contains all 4,399 solar columns at fixed vertical eye illuminance. |
+| Appendix D | [Resolution checks](revision/appendix_D/) for the partially obscured disk, C1 reflection, C2 prismatic transmission and C3 transmission. [Table D.1](revision/tables/table_D_1.csv) retains manuscript rounding. |
+| Appendix E and supplemental figures | [Scaling and accuracy–runtime measurements](revision/appendix_E/scaling_accuracy/) for E.1/S1 and E.2/S2, [BSDF evaluation](revision/appendix_E/bsdf_evaluation/), [solar-sampling profiles](revision/appendix_E/solar_sampling/) and [component errors and substitutions](revision/appendix_E/component_checks/). For the substitution tables use the G-method and Ev-method columns. The NPZ contains C2 arrays ordered by 520 views and 36 solar columns. |
 
-- `EIGCM_manuscript_data_summary.xlsx`: formatted index and summary tables.
-- `csv/`: machine-readable data files named by manuscript figure or table number.
+DGP and Z are dimensionless. Vertical eye illuminance is in lux. Timing files
+identify seconds and the measured stage or workflow. Annual and multi-view
+comparisons use different time sets. The component-substitution tests also
+apply their own paired-sample criteria. Use the sample counts reported in
+each file. The figure directories contain numerical plotting data and
+summary statistics; they do not constitute an archive of the rendered HDR images.
 
-## Conventions
-
-- `DGP` is dimensionless.
-- `Ev` is vertical eye illuminance in lux.
-- The glare-event threshold is DGP >= 0.38.
-- Missing Raytraverse High results for C2 are blank.
-- Method names are standardized as EIGCM (MF1), Jones dcglare,
-  Raytraverse Balanced, and Raytraverse High.
-
-## Important checks
-
-1. The final Fig. 10 plotting script contains values described in the script as
-   approximate visual readings. The CSV files in this package preserve the exact
-   analysis metrics and should be used for any redraw.
-2. The final Fig. 17 redrawing script generates a synthetic scatter cloud while
-   displaying the original summary statistics. The raw saturation-term data are
-   included here and should be used to regenerate the figure for publication.
-3. Table 5 combines baseline values matching the pooled C2 two-view analysis with
-   dense-sampling values from a 4,376-record single-view analysis. The values are
-   retained as reported, but the compared scopes should be reconciled before the
-   final submission.
-4. The manuscript text reports a maximum EIGCM 95th-percentile viewpoint RMSE of
-   0.0316, while the current aligned C1 dataset gives 0.0325 using a linear
-   percentile definition. Confirm the intended C1 source/version and percentile
-   convention.
-5. The underlying directional dataset for Fig. 3 was not identified during this
-   curation pass; only the embedded manuscript figure is currently available.
-
-## Code
-
-https://github.com/a200626190111/EIGCM
+[Pre-revision CSVs](pre_revision/csv/) are retained for comparison. The
+[September snapshot](https://github.com/a200626190111/EIGCM/tree/1d0d12490989352d6a8b202bfa5ff88e7b0ba3ec/manuscript_data)
+contains the corresponding original workbook and ZIP.

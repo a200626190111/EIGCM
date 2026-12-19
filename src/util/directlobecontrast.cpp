@@ -12,6 +12,7 @@ static const char RCSid[] = "$Id$";
 
 #include "direct_lobe_backend.h"
 #include "direct_lobe_proposals.h"
+#include "glarecross.h"
 #include "paths.h"
 #include "platform.h"
 #include "rtio.h"
@@ -22,6 +23,7 @@ static const char RCSid[] = "$Id$";
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -132,11 +134,17 @@ struct Options {
     std::string views_path;
     std::string suns_path;
     std::string output_path;
+    std::string cross_term_path;
+    GlareCrossWriter *cross_output = nullptr;
     std::string sun_output_path;
     std::string sun_irradiance_output_path;
     std::string sun_total_irradiance_output_path;
     std::string lobe_output_path;
     std::string lobe_view_mask_path;
+    std::string external_lobe_proposals_path;
+    std::string probe_mirrors_path;
+    bool probe_stream = false;
+    bool probe_multiview = false;
     std::string octree;
     bool include_sun = true;
     bool include_lobes = true;
@@ -918,16 +926,19 @@ std::size_t refine_sun_tree(SunDiskTree &tree,
 
 double integrate_sun_tree(const SunDiskTree &tree, int dimension,
                           const Sun &sun, const Viewpoint &view,
-                          const Options &options)
+                          const Options &options, GlareCrossWriter *cross = nullptr,
+                          std::size_t view_index = 0, std::size_t time = 0)
 {
     const std::vector<std::vector<int> > adjacency =
         build_adjacency(tree.cells);
     std::vector<unsigned char> visited(tree.cells.size(), 0);
+    std::vector<int> support;
     double contrast = 0.0;
     for (std::size_t start = 0; start < tree.cells.size(); ++start) {
         if (visited[start] || tree.cells[start].luminance <= options.threshold)
             continue;
         std::queue<int> queue;
+        support.clear();
         queue.push(static_cast<int>(start));
         visited[start] = 1;
         int count = 0;
@@ -937,6 +948,8 @@ double integrate_sun_tree(const SunDiskTree &tree, int dimension,
         while (!queue.empty()) {
             const int current = queue.front();
             queue.pop();
+            if (cross)
+                support.push_back(current);
             const Cell &cell = tree.cells[current];
             const double fraction = static_cast<double>(cell.span)/dimension;
             const double omega = sun.solid_angle*fraction*fraction;
@@ -962,6 +975,15 @@ double integrate_sun_tree(const SunDiskTree &tree, int dimension,
             normalized(centroid, "visible-sun centroid"),
             view.direction, options.up);
         contrast += average*average*omega_sum/(position*position);
+        if (cross) {
+            const double scale = 2*average/(position*position);
+            for (const int index : support) {
+                const Cell &cell = tree.cells[index];
+                const double fraction = static_cast<double>(cell.span)/dimension;
+                cross->add(view_index, time, cell.direction,
+                    scale*sun.solid_angle*fraction*fraction);
+            }
+        }
     }
     return contrast;
 }
@@ -1080,6 +1102,11 @@ std::vector<double> evaluate_direct_sun(
         if (!unresolved && maximum_change < options.sun_disk_tolerance)
             break;
     }
+    if (options.cross_output)
+        for (std::size_t time = 0; time < suns.size(); ++time)
+            if (contrast[time] > 0.0)
+                integrate_sun_tree(trees[time], dimension, suns[time], view,
+                    options, options.cross_output, view_index, time);
     return contrast;
 }
 
@@ -1143,6 +1170,9 @@ std::vector<double> evaluate_direct_sun_batch(
                 suns[time].direction, views[view].direction, options.up);
             contrast[index] = average_luminance*average_luminance*
                 visible_solid_angle/(position*position);
+            if (options.cross_output)
+                options.cross_output->add(view, time, suns[time].direction,
+                    2*average_luminance*visible_solid_angle/(position*position));
         }
     if (irradiance_output)
         irradiance_output->swap(irradiance);
@@ -1512,16 +1542,20 @@ std::size_t refine_tree(TimeTree &tree,
 }
 
 double integrate_tree(const TimeTree &tree, int dimension,
-                      const Viewpoint &view, const Options &options)
+                      const Viewpoint &view, const Options &options,
+                      GlareCrossWriter *cross = nullptr,
+                      std::size_t view_index = 0, std::size_t time = 0)
 {
     const std::vector<std::vector<int> > adjacency =
         build_adjacency(tree.cells);
     std::vector<unsigned char> visited(tree.cells.size(), 0);
+    std::vector<int> support;
     double contrast = 0.0;
     for (std::size_t start = 0; start < tree.cells.size(); ++start) {
         if (visited[start] || tree.cells[start].luminance <= options.threshold)
             continue;
         std::queue<int> queue;
+        support.clear();
         queue.push(static_cast<int>(start));
         visited[start] = 1;
         int count = 0;
@@ -1531,6 +1565,8 @@ double integrate_tree(const TimeTree &tree, int dimension,
         while (!queue.empty()) {
             const int current = queue.front();
             queue.pop();
+            if (cross)
+                support.push_back(current);
             const Cell &cell = tree.cells[current];
             const double omega = cell_solid_angle(cell, dimension);
             ++count;
@@ -1554,6 +1590,14 @@ double integrate_tree(const TimeTree &tree, int dimension,
         const double position = guth_position_index(
             normalized(centroid, "lobe centroid"), view.direction, options.up);
         contrast += average*average*omega_sum/(position*position);
+        if (cross) {
+            const double scale = 2*average/(position*position);
+            for (const int index : support) {
+                const Cell &cell = tree.cells[index];
+                cross->add(view_index, time, cell.direction,
+                    scale*cell_solid_angle(cell, dimension));
+            }
+        }
     }
     return contrast;
 }
@@ -1738,7 +1782,9 @@ std::vector<double> evaluate_view(DirectLobeBackend &backend,
     const std::size_t initial_count =
         static_cast<std::size_t>(options.resolution)*options.resolution;
     for (std::size_t time = 0; time < suns.size(); ++time) {
-        if (!suns[time].active)
+        if (!suns[time].active ||
+                (!options.external_lobe_proposals_path.empty() &&
+                 proposal_sets[time].empty()))
             continue;
         for (std::size_t proposal = 0;
                 proposal < proposal_sets[time].size(); ++proposal) {
@@ -1914,6 +1960,11 @@ std::vector<double> evaluate_view(DirectLobeBackend &backend,
         if (stable_passes >= options.convergence_passes)
             break;
     }
+    if (options.cross_output)
+        for (std::size_t time = 0; time < suns.size(); ++time)
+            if (contrast[time] > 0.0)
+                integrate_tree(trees[time], dimension, view, options,
+                    options.cross_output, view_index, time);
     return contrast;
 }
 
@@ -1947,7 +1998,9 @@ std::vector<double> evaluate_view_batch(
         state.contrast.assign(suns.size(), 0.0);
 
         for (std::size_t time = 0; time < suns.size(); ++time) {
-            if (!suns[time].active)
+            if (!suns[time].active ||
+                    (!options.external_lobe_proposals_path.empty() &&
+                     proposal_sets[time].empty()))
                 continue;
             TimeTree &tree = state.trees[time];
             for (std::size_t proposal = 0;
@@ -2183,10 +2236,16 @@ std::vector<double> evaluate_view_batch(
 
     std::vector<double> result(states.size()*suns.size(), 0.0);
     for (std::size_t state_index = 0;
-            state_index < states.size(); ++state_index)
-        std::copy(states[state_index].contrast.begin(),
-                  states[state_index].contrast.end(),
+            state_index < states.size(); ++state_index) {
+        const ViewLobeState &state = states[state_index];
+        if (options.cross_output)
+            for (std::size_t time = 0; time < suns.size(); ++time)
+                if (state.contrast[time] > 0.0)
+                    integrate_tree(state.trees[time], dimension, state.view,
+                        options, options.cross_output, state.view_index, time);
+        std::copy(state.contrast.begin(), state.contrast.end(),
                   result.begin()+state_index*suns.size());
+    }
     return result;
 }
 
@@ -2198,6 +2257,86 @@ std::vector<std::string> split_words(const std::string &text)
     while (input >> word)
         words.push_back(word);
     return words;
+}
+
+std::vector<std::vector<DirectLobeProposal> > load_external_lobe_proposals(
+    const std::string &path, const std::vector<Sun> &suns)
+{
+    std::ifstream input(path.c_str());
+    if (!input)
+        throw std::runtime_error(
+            "cannot open external lobe proposal file '"+path+"'");
+    std::vector<std::vector<DirectLobeProposal> > result(suns.size());
+    std::string line;
+    std::size_t line_number = 0;
+    while (std::getline(input, line)) {
+        ++line_number;
+        if (line.empty())
+            continue;
+        std::vector<std::string> fields;
+        std::istringstream row(line);
+        std::string field;
+        while (std::getline(row, field, ','))
+            fields.push_back(field);
+        if (fields.size() < 6)
+            throw std::runtime_error(
+                "invalid external proposal row at line "+
+                std::to_string(line_number));
+        char *end = NULL;
+        const long time_value = std::strtol(fields[0].c_str(), &end, 10);
+        if (!end || *end) {
+            if (line_number == 1)
+                continue;
+            throw std::runtime_error(
+                "invalid Sun index in external proposal file at line "+
+                std::to_string(line_number));
+        }
+        if (time_value < 0 ||
+                static_cast<std::size_t>(time_value) >= suns.size())
+            throw std::runtime_error(
+                "external proposal Sun index out of range at line "+
+                std::to_string(line_number));
+        const std::size_t time = static_cast<std::size_t>(time_value);
+        if (!suns[time].active)
+            continue;
+        Vec3 direction;
+        for (int component = 0; component < 3; ++component)
+            if (!parse_double(fields[3+component].c_str(),
+                              direction[component]))
+                throw std::runtime_error(
+                    "invalid external proposal direction at line "+
+                    std::to_string(line_number));
+        DirectLobeProposal proposal;
+        proposal.direction = normalized(
+            direction, "external direct-lobe proposal");
+        proposal.solid_angle = std::max(suns[time].solid_angle, 1.0e-9);
+        /* Forward-traced directions are already in the observer domain, so
+         * neither external kind uses the input solar-disk remapping.  Sharp
+         * peaks own their source solid angle; rough seeds only guide adaptive
+         * refinement and retain the observer-cell solid angle. */
+        proposal.kinds = DLP_PRISM;
+        if (fields.size() >= 14) {
+            std::string kind = fields[13];
+            const std::string whitespace = " \t\r\n";
+            const std::string::size_type first = kind.find_first_not_of(
+                whitespace);
+            const std::string::size_type last = kind.find_last_not_of(
+                whitespace);
+            kind = first == std::string::npos ? std::string() :
+                kind.substr(first, last-first+1);
+            if (kind == "rough")
+                proposal.kinds = DLP_ROUGH_SEED;
+            else if (kind != "prism" && kind != "sharp")
+                throw std::runtime_error(
+                    "invalid external proposal kind at line "+
+                    std::to_string(line_number));
+        }
+        result[time].push_back(proposal);
+    }
+    if (!input.eof())
+        throw std::runtime_error(
+            "error reading external lobe proposal file '"+path+"'");
+    return result;
 }
 
 std::string require_value(int &index, int argc, char **argv,
@@ -2253,11 +2392,17 @@ void usage(FILE *stream, const char *program)
         "  --sun-total-irradiance-output f\n"
         "                             include mirror virtual-source irradiance\n"
         "  --lobe-output file         write direct-lobe component matrix\n"
+        "  --cross-term-output file   export directional weights for the primary matrix\n"
         "  --lobe-view-mask file      one 0/1 entry per viewpoint; 0 skips lobe sampling\n"
+        "  --external-lobe-proposals f\n"
+        "                             experimental forward-traced proposal CSV\n"
         "  --render-options \"...\"   additional built-in Radiance options\n"
         "  -vu x y z                  preferred view-up vector (default 0 0 1)\n"
         "  -n count                   built-in Radiance workers (default 1)\n"
         "  -o file                    output matrix (default stdout)\n\n"
+        "  --probe-stream             one-view binary angular luminance queries\n"
+        "  --probe-multiview          binary queries with a zero-based view index\n"
+        "  --probe-mirrors file       reflected material allowlist for queries\n"
         "Rows are viewpoints and columns follow source records in suns.rad.\n"
         "The default output is the sum of directly visible sun and clustered "
         "non-diffuse transmission/refraction lobes. Mirror paths and XML "
@@ -2414,6 +2559,9 @@ Options parse_options(int argc, char **argv)
         else if (argument == "--lobe-view-mask")
             options.lobe_view_mask_path =
                 require_value(index, argc, argv, argument);
+        else if (argument == "--external-lobe-proposals")
+            options.external_lobe_proposals_path =
+                require_value(index, argc, argv, argument);
         else if (argument == "--render-options") {
             const std::vector<std::string> extra = split_words(
                 require_value(index, argc, argv, argument));
@@ -2429,8 +2577,16 @@ Options parse_options(int argc, char **argv)
         } else if (argument == "-n")
             options.nproc = parse_int(
                 require_value(index, argc, argv, argument), "worker count");
+        else if (argument == "--cross-term-output")
+            options.cross_term_path = require_value(index, argc, argv, argument);
         else if (argument == "-o")
             options.output_path = require_value(index, argc, argv, argument);
+        else if (argument == "--probe-stream")
+            options.probe_stream = true;
+        else if (argument == "--probe-multiview")
+            options.probe_multiview = true;
+        else if (argument == "--probe-mirrors")
+            options.probe_mirrors_path = require_value(index, argc, argv, argument);
         else if (!argument.empty() && argument[0] == '-')
             throw std::runtime_error("unknown option '" + argument + "'");
         else if (options.octree.empty())
@@ -2483,14 +2639,24 @@ Options parse_options(int argc, char **argv)
             (!options.lobe_output_path.empty() && !options.include_lobes))
         throw std::runtime_error(
             "component output requested for a disabled calculation");
+    if (!options.external_lobe_proposals_path.empty() &&
+            !options.include_lobes)
+        throw std::runtime_error(
+            "external lobe proposals requested for a disabled lobe calculation");
     if ((!options.sun_irradiance_output_path.empty() ||
             !options.sun_total_irradiance_output_path.empty()) &&
             options.sun_mode != SUN_BATCH)
         throw std::runtime_error(
             "sun irradiance output requires --sun-mode batch");
     std::set<std::string> output_paths;
-    if (!options.output_path.empty())
-        output_paths.insert(options.output_path);
+    if (!options.cross_term_path.empty()) {
+        if (options.probe_stream || options.probe_multiview)
+            throw std::runtime_error("cross-term output requires contrast mode");
+        output_paths.insert(options.cross_term_path);
+    }
+    if (!options.output_path.empty() &&
+            !output_paths.insert(options.output_path).second)
+        throw std::runtime_error("cross-term output must use a separate file");
     if (!options.sun_output_path.empty() &&
             !output_paths.insert(options.sun_output_path).second)
         throw std::runtime_error("output matrix paths must be distinct");
@@ -2640,17 +2806,114 @@ void write_irradiance_matrix(const Options &options, const std::string &path,
         throw std::runtime_error("error writing output matrix");
 }
 
+void run_probe_stream(DirectLobeBackend &backend, const Options &options,
+                      const std::vector<Viewpoint> &views,
+                      const std::vector<std::string> &modifiers)
+{
+    std::vector<std::string> mirrors;
+    if (!options.probe_mirrors_path.empty()) {
+        std::ifstream file(options.probe_mirrors_path.c_str());
+        if (!file)
+            throw std::runtime_error("cannot read probe mirror allowlist");
+        std::string line;
+        while (std::getline(file, line)) {
+            std::istringstream words(line.substr(0, line.find('#')));
+            std::string name;
+            while (words >> name)
+                mirrors.push_back(name);
+        }
+    }
+    backend.set_window_mirrors(mirrors);
+    SET_FILE_BINARY(stdin);
+    SET_FILE_BINARY(stdout);
+    struct Probe {
+        std::uint32_t time;
+        float direction[3];
+    };
+    struct ViewProbe {
+        Probe ray;
+        std::uint32_t view;
+    };
+    static_assert(sizeof(Probe) == 16, "unexpected probe record layout");
+    static_assert(sizeof(ViewProbe) == 20, "unexpected multiview probe record layout");
+    std::size_t requested = 0, traced = 0;
+    std::uint32_t count;
+    while (std::fread(&count, sizeof(count), 1, stdin) == 1 && count) {
+        if (count > 262144)
+            throw std::runtime_error("probe request exceeds 262144 directions");
+        const bool multi = options.probe_multiview;
+        std::vector<Probe> input(multi ? 0 : count);
+        std::vector<ViewProbe> multiview(multi ? count : 0);
+        const std::size_t read = multi ?
+            std::fread(multiview.data(), sizeof(ViewProbe), count, stdin) :
+            std::fread(input.data(), sizeof(Probe), count, stdin);
+        if (read != count)
+            throw std::runtime_error("truncated probe request");
+        std::vector<DirectLobeRay> rays;
+        rays.reserve(count);
+        std::vector<std::size_t> indices(count);
+        std::map<std::pair<std::uint32_t, std::array<float, 6> >, std::size_t> unique;
+        for (std::size_t i = 0; i < count; ++i) {
+            const Probe &p = multi ? multiview[i].ray : input[i];
+            const std::size_t view = multi ? multiview[i].view : 0;
+            if (p.time >= modifiers.size() || view >= views.size())
+                throw std::runtime_error("invalid probe solar column or view index");
+            DirectLobeRay ray;
+            ray.origin = views[view].origin;
+            ray.direction = normalized(
+                Vec3{{p.direction[0], p.direction[1], p.direction[2]}},
+                "probe direction");
+            ray.target_modifier = p.time;
+            indices[i] = rays.size();
+            if (multi) {
+                // Match the float coordinates actually passed to the backend.
+                std::array<float, 6> coords;
+                for (int j = 0; j < 3; ++j) {
+                    coords[j] = static_cast<float>(ray.origin[j]);
+                    coords[j + 3] = static_cast<float>(ray.direction[j]);
+                    if (!std::isfinite(coords[j]) || !std::isfinite(coords[j + 3]))
+                        throw std::runtime_error("nonfinite probe coordinates");
+                }
+                const auto found = unique.emplace(std::make_pair(p.time, coords), rays.size());
+                indices[i] = found.first->second;
+                if (!found.second)
+                    continue;
+            }
+            rays.push_back(ray);
+        }
+        requested += count;
+        traced += rays.size();
+        const std::vector<float> rgb =
+            backend.trace(modifiers, rays, DLT_WINDOW_REPLACEMENT);
+        std::vector<float> values(count);
+        for (std::size_t i = 0; i < count; ++i)
+            values[i] = static_cast<float>(rgb_luminance(rgb.data()+3*indices[i]));
+        if (std::fwrite(values.data(), sizeof(float), count, stdout) != count ||
+                std::fflush(stdout))
+            throw std::runtime_error("cannot write probe result");
+    }
+    if (std::ferror(stdin))
+        throw std::runtime_error("cannot read probe request");
+    if (options.probe_multiview && !options.quiet)
+        std::fprintf(stderr, "shared probes: %zu traced for %zu requests\n", traced, requested);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
     progname = fixargv0(argv[0]);
     try {
-        const Options options = parse_options(argc, argv);
+        Options options = parse_options(argc, argv);
         const std::vector<Viewpoint> views = load_views(options.views_path);
         const std::vector<unsigned char> lobe_view_mask =
             load_lobe_view_mask(options.lobe_view_mask_path, views.size());
         const std::vector<Sun> suns = load_suns(options.suns_path);
+        GlareCrossWriter cross;
+        if (!options.cross_term_path.empty()) {
+            cross.open(options.cross_term_path, views.size(), suns.size());
+            options.cross_output = &cross;
+        }
         std::vector<std::string> modifiers;
         modifiers.reserve(suns.size());
         std::size_t active = 0;
@@ -2669,8 +2932,16 @@ int main(int argc, char **argv)
         DirectLobeBackend backend(options.nproc, options.accumulation,
                                   options.render_options);
         backend.load_scene(options.octree);
+        if (options.probe_stream || options.probe_multiview) {
+            if (!options.output_path.empty() || (options.probe_stream &&
+                    (views.size() != 1 || options.probe_multiview)))
+                throw std::runtime_error("choose one probe stream mode; single-view mode requires one view");
+            run_probe_stream(backend, options, views, modifiers);
+            return 0;
+        }
         std::unique_ptr<DirectLobeProposalGenerator> proposal_generator;
-        if (options.include_lobes) {
+        if (options.include_lobes &&
+                options.external_lobe_proposals_path.empty()) {
             DirectLobeProposalOptions proposal_options;
             proposal_options.normal_tolerance_degrees =
                 options.proposal_normal_tolerance;
@@ -2722,7 +2993,19 @@ int main(int argc, char **argv)
             views.size()*suns.size(), 0.0);
         std::vector<std::vector<DirectLobeProposal> > proposal_sets(
             suns.size());
-        if (proposal_generator.get())
+        if (!options.external_lobe_proposals_path.empty()) {
+            proposal_sets = load_external_lobe_proposals(
+                options.external_lobe_proposals_path, suns);
+            if (!options.quiet) {
+                std::size_t proposal_count = 0;
+                for (std::size_t time = 0; time < proposal_sets.size(); ++time)
+                    proposal_count += proposal_sets[time].size();
+                std::fprintf(stderr,
+                    "directlobecontrast: loaded %lu forward-traced lobe "
+                    "proposals\n",
+                    static_cast<unsigned long>(proposal_count));
+            }
+        } else if (proposal_generator.get())
             for (std::size_t time = 0; time < suns.size(); ++time)
                 if (suns[time].active)
                     proposal_sets[time] = proposal_generator->generate(
@@ -2786,6 +3069,7 @@ int main(int argc, char **argv)
         const OutputComponent primary_component =
             options.include_sun && options.include_lobes ? OUTPUT_TOTAL :
             (options.include_sun ? OUTPUT_DIRECT_SUN : OUTPUT_DIRECT_LOBE);
+        cross.close();
         write_matrix(options, options.output_path, primary_component,
                      contrast, views.size(), suns.size(), argc, argv);
         if (!options.sun_output_path.empty())

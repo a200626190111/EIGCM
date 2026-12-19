@@ -4,8 +4,9 @@ EIGCM is an enhanced imageless annual daylight-glare workflow built on
 Radiance. It retains a reusable MF1 Reinhart background and explicitly resolves
 the finite solar disk, analytical transmission/refraction lobes, first- and
 second-order specular reflections, and compact BSDF/aBSDF transmission peaks.
-Matched coarse direct terms are removed before the explicit source terms are
-added to the final Daylight Glare Probability (DGP).
+Matched coarse direct terms are removed from the background. To calculate DGP,
+the scheduler combines the residual and explicit glare-source contributions
+with the cross term evaluated at the retained source directions.
 
 This repository is a Radiance 6.1 source tree with the EIGCM utilities,
 automatic scheduler, and the four validation cases used in the accompanying
@@ -62,7 +63,8 @@ A complete Balanced run is computationally intensive. Use
 ## Manuscript source data
 
 The numerical source data associated with the manuscript figures and tables are
-available in [`manuscript_data/`](manuscript_data/). The directory contains a
+available in the [revised manuscript data index](manuscript_data/README.md). It links to the
+corrected Fig. 10 values, Appendix A commands, sensitivity tests and runtime profiles, a
 formatted Excel summary, machine-readable CSV files organized by figure or
 table number, and a [downloadable ZIP archive](manuscript_data/EIGCM_manuscript_source_data.zip).
 

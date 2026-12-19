@@ -1,0 +1,8 @@
+Metric,"sunres=9, srcnlev=2","sunres=18, srcnlev=3",Change
+Ev MAE,248.74 lx,235.65 lx,5.3%
+Ev RMSE,530.96 lx,481.21 lx,9.4%
+Ev MBE,-111.3 lx,-153.9 lx,More negative
+DGP MAE,0.0156,0.01547,0.8% lower
+DGP RMSE,0.0353,0.02764,21.7% lower
+DGP (R2),0.976,0.986,Higher
+DGP CCC,0.988,0.991,Higher

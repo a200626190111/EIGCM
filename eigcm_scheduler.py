@@ -1440,6 +1440,7 @@ class PlanBuilder:
         self.photometric = settings.get("radiance", "photometric_weights", "47.4 119.9 11.6")
         if len(split_config_list(self.photometric)) != 3:
             raise SchedulerError("radiance.photometric_weights must contain three values")
+        self.cross_terms = settings.getbool("dcglare2", "cross_terms", True)
         self._group_results: Dict[str, Dict[str, str]] = {}
         self._bsdf_transfer_cache: Dict[Tuple[object, ...], Tuple[str, str]] = {}
         self.include_direct_ev, _ = auto_bool(
@@ -2046,7 +2047,8 @@ class PlanBuilder:
         guard = self.s.getfloat(
             "directlobecontrast", "lobe_disk_pilot_guard_angle", 1.0
         )
-        base = """{tool} -q -vf {views} -S {suns} \\
+        cross = self.p("directlobecontrast.cross")
+        base = """{tool} {cross_arg}-q -vf {views} -S {suns} \\
   --sun-output {sun} --lobe-output {lobe} \\
   --sun-irradiance-output {irradiance} --sun-mode batch \\
   --sun-samples {sun_samples} --lobe-samples {lobe_samples} \\
@@ -2055,6 +2057,7 @@ class PlanBuilder:
   --lobe-sun-disk-pilot-guard-angle {guard} \\
   -n {nproc} -o {output} {octree}""".format(
             tool=q(tool),
+            cross_arg=("--cross-term-output " + q(cross) + " ") if self.cross_terms else "",
             views=q(self.views),
             suns=q(self.p("suns.rad")),
             sun=q(sun),
@@ -2075,7 +2078,7 @@ class PlanBuilder:
             "contrast",
             "Resolve the finite solar disk and analytical transmission/refraction lobes",
             base,
-            [output, sun, lobe, irradiance],
+            [output, sun, lobe, irradiance] + ([cross] if self.cross_terms else []),
             [self.views, self.p("suns.rad"), self.p("sun_explicit.oct")],
             [tool],
         )
@@ -2101,10 +2104,12 @@ class PlanBuilder:
         samples = self.s.getint("ttsuncontrast", "bsdf_samples", 256)
         disk_samples = self.s.getint("ttsuncontrast", "sun_disk_samples", 1)
         seed = self.s.getint("ttsuncontrast", "sample_seed", 1)
-        base = """{tool} -q -vf {views} -S {suns} --auto-bsdf {octree} \\
+        cross = self.p("ttsuncontrast.cross")
+        base = """{tool} {cross_arg}-q -vf {views} -S {suns} --auto-bsdf {octree} \\
   --bsdf-samples {samples} --sun-disk-samples {disk_samples} \\
   --sample-seed {seed} -n {nproc} -o {output}""".format(
             tool=q(tool),
+            cross_arg=("--cross-term-output " + q(cross) + " ") if self.cross_terms else "",
             views=q(self.views),
             suns=q(self.p("suns.rad")),
             octree=q(self.p("sun_explicit.oct")),
@@ -2120,7 +2125,7 @@ class PlanBuilder:
             "contrast",
             "Resolve compact non-diffuse BSDF/aBSDF transmission peaks",
             base,
-            [output],
+            [output] + ([cross] if self.cross_terms else []),
             [self.views, self.p("suns.rad"), self.p("sun_explicit.oct")],
             [tool],
         )
@@ -2155,7 +2160,8 @@ class PlanBuilder:
         mirror_output = ""
         if self.include_specular_ev:
             mirror_output = "--mirror-illuminance-output {}".format(q(illuminance))
-        base = """{tool} -q -vf {views} -S {suns} {auto_args} \\
+        cross = self.p("specularcontrast.cross")
+        base = """{tool} {cross_arg}-q -vf {views} -S {suns} {auto_args} \\
   --sun-disk-samples {disk} --secondary-sun-disk-samples {secondary_disk} \\
   --sun-disk-seed 0 --rough-samples {rough} \\
   --rough-secondary-samples {rough_secondary} --rough-seed 0 \\
@@ -2170,6 +2176,7 @@ class PlanBuilder:
   --normal-tolerance 0.25 {mirror_output} -n {nproc} -b {block} -t {threshold} \\
   {octree} > {output}""".format(
             tool=q(tool),
+            cross_arg=("--cross-term-output " + q(cross) + " ") if self.cross_terms else "",
             views=q(self.views),
             suns=q(self.p("suns.rad")),
             auto_args=auto_args,
@@ -2189,7 +2196,7 @@ class PlanBuilder:
             output=q(output),
         )
         base = self.command_with_extra("specularcontrast", base)
-        outputs = [output]
+        outputs = [output] + ([cross] if self.cross_terms else [])
         if mirror_output:
             outputs.append(illuminance)
         allowlist_input = (
@@ -2347,14 +2354,21 @@ class PlanBuilder:
                         q(result["tds_direct"]),
                     ]
                 )
+        sample_files = [
+            path
+            for step in self.steps if step.stage == "contrast"
+            for path in step.outputs if path.endswith(".cross")
+        ]
         if contrast:
             parts.extend(["-wSpecularContrast", q(contrast)])
+            for sample_file in sample_files:
+                parts.extend(["-wCrossTermSamples", q(sample_file)])
         extra = self.s.get("dcglare2", "extra_args", "")
         if extra:
             parts.append(extra)
         parts.extend([q(ev), ">", q(output)])
         command = (" " + "\\" + "\n  ").join(parts)
-        inputs = [self.views, ev] + ([contrast] if contrast else [])
+        inputs = [self.views, ev] + ([contrast] + sample_files if contrast else [])
         for result in self._group_results.values():
             inputs.extend([result["vtotal"], result["tds_total"]])
             if contrast:

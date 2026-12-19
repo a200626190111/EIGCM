@@ -64,6 +64,28 @@ ideal_args=(
 )
 "$binary" "${ideal_args[@]}" > "$work/ideal_reuse.mtx"
 "$binary" "${ideal_args[@]:0:${#ideal_args[@]}-1}" \
+    --cross-term-output "$work/ideal.cross" "$work/ideal.oct" \
+    > "$work/ideal_with_cross.mtx"
+cmp "$work/ideal_reuse.mtx" "$work/ideal_with_cross.mtx"
+python3 - "$work" <<'PY'
+import math
+from pathlib import Path
+import struct
+import sys
+
+work = Path(sys.argv[1])
+data = (work / "ideal.cross").read_bytes()
+assert struct.unpack_from("=III", data) == (0x45474331, 2, 2)
+records = list(struct.iter_unpack("=II4d", data[12:]))
+assert {(r[0], r[1]) for r in records} == {(0, 0), (0, 1), (1, 0), (1, 1)}
+matrix = (work / "ideal_reuse.mtx").read_text().split()
+for view, time, x, y, z, weight in records:
+    assert z < -0.97
+    luminance = 179 * (100 if time == 0 else 50)
+    assert math.isclose(luminance * weight / 2, float(matrix[view * 2 + time]),
+                        rel_tol=2e-6)
+PY
+"$binary" "${ideal_args[@]:0:${#ideal_args[@]}-1}" \
     --no-origin-reuse "$work/ideal.oct" > "$work/ideal_no_reuse.mtx"
 
 cat > "$work/ideal_expected.mtx" <<'EOF'
@@ -130,8 +152,18 @@ rough_common=(
     -S "$work/rough_suns.rad" --auto-materials --reflection-level 3 \
     --max-specular-bounces 1 --rough-samples 64 \
     --rough-pilot-samples 16 --rough-secondary-samples 4 \
+    --save-normals "$work/auto_normals.txt" \
+    --save-reflection-paths "$work/auto_paths.txt" \
     -t 0 "$work/rough.oct" > "$work/rough_auto.mtx" \
     2> "$work/rough_auto.stderr"
+
+"$binary" -h -q -vf "$work/rough_views.pts" \
+    -S "$work/rough_suns.rad" --auto-materials \
+    --max-specular-bounces 1 --rough-samples 64 \
+    --rough-pilot-samples 16 --rough-secondary-samples 4 \
+    --cached-reflections "$work/auto_normals.txt" "$work/auto_paths.txt" \
+    -t 0 "$work/rough.oct" > "$work/rough_cached.mtx"
+cmp "$work/rough_auto.mtx" "$work/rough_cached.mtx"
 
 printf '2.422678947e+09\n' > "$work/rough_fixed_expected.mtx"
 printf '9.113496635e+08\n' > "$work/rough_adaptive_expected.mtx"

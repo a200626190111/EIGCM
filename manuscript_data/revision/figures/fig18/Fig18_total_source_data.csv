@@ -1,0 +1,5 @@
+"method","BSDF_format","total_seconds","scope"
+"Raytraverse","Klems","131.121","scene+skyrun+sunrun+evaluate"
+"Raytraverse","TensorTree","2695.43","scene+skyrun+sunrun+evaluate"
+"EIGCM","Klems","32.849593223","C2 V1, MF1, 4399 steps, 16 workers, fixed groups with cross term; excludes one-time TDS preprocessing."
+"EIGCM","TensorTree","48.857589626999996","C2 V1, MF1, 4399 steps, 16 workers, fixed groups with cross term; excludes one-time TDS preprocessing."

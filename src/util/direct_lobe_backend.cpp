@@ -16,12 +16,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <vector>
 
 namespace {
 
 const unsigned int kDirectLobeEvent = 6u;
+const unsigned int kExcludedMirror = 1u << 31;
+bool filter_window_mirrors = false;
+std::set<std::string> window_mirrors;
 
 struct DirectLobeFilterContext {
     DirectLobeTraceMode mode;
@@ -96,6 +100,9 @@ int classify_direct_lobe_spawn(RAY *ray, const RAY *parent)
      * whether Radiance represents it as mirror, metal, plastic, dielectric,
      * or another reflective material. */
     if (rtype & RAYREFL) {
+        if (filter_window_mirrors &&
+                (!material->oname || !window_mirrors.count(material->oname)))
+            ray->rpath_depth |= kExcludedMirror;
         mark_redirect(ray);
         append_path_event(ray, RPE_MIRROR);
         return 1;
@@ -176,6 +183,9 @@ int accept_solar_terminal(const RAY *ray, void *data)
         return 0;
     if (context->mode == DLT_STRAIGHT_SUN)
         return ray->rpath_redirect_count == 0;
+    if (context->mode == DLT_WINDOW_REPLACEMENT)
+        return !ray->rpath_bsdf_count && !(ray->rpath_depth & kExcludedMirror) &&
+               ray->rpath_mirror_count <= 2;
     /* Keep this partition disjoint from specularcontrast and
      * ttsuncontrast.  Mixed mirror/lobe paths require a dedicated matched
      * replacement term and are not included here. */
@@ -271,8 +281,17 @@ public:
     ~Impl()
     {
         manager_.Cleanup(true);
+        filter_window_mirrors = false;
+        window_mirrors.clear();
         direct_specular_only = previous_direct_specular_only_;
         ray_spawn_check = previous_spawn_check_;
+    }
+
+    void set_window_mirrors(const std::vector<std::string> &materials)
+    {
+        window_mirrors.clear();
+        window_mirrors.insert(materials.begin(), materials.end());
+        filter_window_mirrors = true;
     }
 
     void load_scene(const std::string &octree)
@@ -559,6 +578,12 @@ DirectLobeBackend::~DirectLobeBackend()
 void DirectLobeBackend::load_scene(const std::string &octree)
 {
     impl_->load_scene(octree);
+}
+
+void DirectLobeBackend::set_window_mirrors(
+    const std::vector<std::string> &materials)
+{
+    impl_->set_window_mirrors(materials);
 }
 
 std::vector<float> DirectLobeBackend::trace(
