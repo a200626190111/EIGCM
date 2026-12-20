@@ -15,7 +15,10 @@ class RoughGridTests(unittest.TestCase):
 
             def run(tool, *args):
                 exe = folder / (tool + (".exe" if os.name == "nt" else ""))
-                env = dict(os.environ, RAYPATH="." + os.pathsep + str(folder.parent / "lib"))
+                # Automatic discovery invokes oconv and rtrace by name.
+                env = dict(os.environ,
+                           PATH=str(folder) + os.pathsep + os.environ.get("PATH", ""),
+                           RAYPATH="." + os.pathsep + str(folder.parent / "lib"))
                 return subprocess.run([str(exe), *args], cwd=cwd, env=env,
                                       capture_output=True, check=True, timeout=60)
 
