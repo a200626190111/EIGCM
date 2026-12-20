@@ -211,6 +211,13 @@ Use `--force` when comparing modes or replacing the executable.
 
 ### `[specularcontrast]`
 
+For rough reflections, the solver reuses angular grid coordinates and
+tests the adaptive cell selection before constructing fine directions
+where the grid permits it. Co-located views can share ray results for
+the same solar target. Visibility, illuminance projection and glare
+position indices are evaluated for each view. These optimizations
+preserve the sampling settings and require no configuration changes.
+
 On Linux from 0.3.5, the built-in reflection tracer dispatches up to 64
 independent targeted rays per worker request. Each ray has a separate
 source, reflection mask and RGB result. The worker limit comes from

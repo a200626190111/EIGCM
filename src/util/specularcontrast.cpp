@@ -1660,37 +1660,51 @@ double rough_rotation(int seed, std::size_t time_index,
     return 2.0*PI*unit;
 }
 
-Vec3 cap_sample_direction(const Vec3 &axis, double radius,
-                          double disk_x, double disk_y, double rotation)
-{
-    const Vec3 reference = std::fabs(axis[2]) < 0.9 ?
-        Vec3{{0.0, 0.0, 1.0}} : Vec3{{0.0, 1.0, 0.0}};
-    const Vec3 tangent_x = normalized(cross(reference, axis),
-                                      "rough-cap tangent");
-    const Vec3 tangent_y = cross(axis, tangent_x);
-    const double rotated_x = disk_x*std::cos(rotation)-
-                             disk_y*std::sin(rotation);
-    const double rotated_y = disk_x*std::sin(rotation)+
-                             disk_y*std::cos(rotation);
-    const double radius_squared = std::min(
-        1.0, rotated_x*rotated_x+rotated_y*rotated_y);
-    const double cosine_theta = std::max(
-        -1.0, 1.0-radius_squared*(1.0-std::cos(radius)));
-    const double sine_theta = std::sqrt(std::max(
-        0.0, 1.0-cosine_theta*cosine_theta));
-    const double disk_radius = std::sqrt(radius_squared);
-    const double local_x = disk_radius > kEpsilon ?
-        sine_theta*rotated_x/disk_radius : 0.0;
-    const double local_y = disk_radius > kEpsilon ?
-        sine_theta*rotated_y/disk_radius : 0.0;
-    return normalized(Vec3{{
-        cosine_theta*axis[0] + local_x*tangent_x[0] +
-            local_y*tangent_y[0],
-        cosine_theta*axis[1] + local_x*tangent_x[1] +
-            local_y*tangent_y[1],
+// The tangent frame and rotation are constant over a complete sampling cap.
+struct CapFrame {
+    Vec3 axis, tangent_x, tangent_y;
+    double cos_rotation, sin_rotation, cos_radius;
+
+    CapFrame(const Vec3 &direction, double radius, double rotation)
+        : axis(direction), cos_rotation(std::cos(rotation)),
+          sin_rotation(std::sin(rotation)), cos_radius(std::cos(radius))
+    {
+        const Vec3 reference = std::fabs(axis[2]) < 0.9 ?
+            Vec3{{0.0, 0.0, 1.0}} : Vec3{{0.0, 1.0, 0.0}};
+        tangent_x = normalized(cross(reference, axis), "rough-cap tangent");
+        tangent_y = cross(axis, tangent_x);
+    }
+
+    Vec3 sample(double disk_x, double disk_y) const
+    {
+        const double rotated_x = disk_x*cos_rotation-
+                                 disk_y*sin_rotation;
+        const double rotated_y = disk_x*sin_rotation+
+                                 disk_y*cos_rotation;
+        const double radius_squared = std::min(
+            1.0, rotated_x*rotated_x+rotated_y*rotated_y);
+        const double cosine_theta = std::max(
+            -1.0, 1.0-radius_squared*(1.0-cos_radius));
+        const double sine_theta = std::sqrt(std::max(
+            0.0, 1.0-cosine_theta*cosine_theta));
+        const double disk_radius = std::sqrt(radius_squared);
+        const double local_x = disk_radius > kEpsilon ?
+            sine_theta*rotated_x/disk_radius : 0.0;
+        const double local_y = disk_radius > kEpsilon ?
+            sine_theta*rotated_y/disk_radius : 0.0;
+        const Vec3 direction = {{
+            cosine_theta*axis[0] + local_x*tangent_x[0] +
+                local_y*tangent_y[0],
+            cosine_theta*axis[1] + local_x*tangent_x[1] +
+                local_y*tangent_y[1],
             cosine_theta*axis[2] + local_x*tangent_x[2] +
-            local_y*tangent_y[2]}}, "rough-cap sample direction");
-}
+                local_y*tangent_y[2]}};
+        const double length = norm(direction);
+        if (length <= kEpsilon)
+            throw std::runtime_error("zero-length rough-cap sample direction");
+        return Vec3{{direction[0]/length, direction[1]/length, direction[2]/length}};
+    }
+};
 
 void expand_solar_disk_candidates(std::vector<WorkChunk> &work,
                                   const std::vector<Viewpoint> &views,
@@ -1724,6 +1738,7 @@ void expand_solar_disk_candidates(std::vector<WorkChunk> &work,
                 options.sun_disk_seed, seed.time_index,
                 stable_vector_key(views[seed.view_index].origin),
                 candidate_sampling_key(seed));
+            const CapFrame frame(seed.direction, radius, rotation);
             for (int row = 0; row < side; ++row)
                 for (int column = 0; column < side; ++column) {
                     double disk_x, disk_y;
@@ -1732,8 +1747,7 @@ void expand_solar_disk_candidates(std::vector<WorkChunk> &work,
                                     disk_x, disk_y);
                     Candidate sample = seed;
                     sample.disk_seed_index = candidate_index;
-                    sample.direction = cap_sample_direction(
-                        seed.direction, radius, disk_x, disk_y, rotation);
+                    sample.direction = frame.sample(disk_x, disk_y);
                     if (dot(sample.direction,
                             views[seed.view_index].direction) <= kEpsilon)
                         continue;
@@ -1749,15 +1763,31 @@ void expand_solar_disk_candidates(std::vector<WorkChunk> &work,
     }
 }
 
+struct RoughRefinement {
+    int medium_side;
+    const std::vector<char> &fallback;
+    const std::vector<std::set<int> > &active_cells;
+};
+
 void expand_rough_candidates(std::vector<WorkChunk> &work,
                              const std::vector<Sun> &suns,
                              const std::vector<Viewpoint> &views,
-                             const Vec3 &up, const Options &options)
+                             const Vec3 &up, const Options &options,
+                             const RoughRefinement *refine = nullptr)
 {
     if (options.rough_samples <= 0)
         return;
     const int side = static_cast<int>(
         std::sqrt(static_cast<double>(options.rough_samples)));
+    // Use the original row-major disk coordinates in every cap. The option
+    // validator guarantees an integer number of children on each axis.
+    const int ratio = refine ? side/refine->medium_side : 1;
+    std::vector<std::array<double, 2> > disk(options.rough_samples);
+    for (int row = 0; row < side; ++row)
+        for (int column = 0; column < side; ++column) {
+            auto &xy = disk[row*side+column];
+            concentric_disk((column+0.5)/side, (row+0.5)/side, xy[0], xy[1]);
+        }
 
     for (std::size_t batch = 0; batch < work.size(); ++batch) {
         typedef std::pair<std::size_t, std::size_t> GroupKey;
@@ -1769,11 +1799,24 @@ void expand_rough_candidates(std::vector<WorkChunk> &work,
         }
 
         std::vector<Candidate> expanded;
+        // Reserve the selected cells only. The view hemisphere can still
+        // clip some of them. No second vector of filtered rays is needed.
+        std::size_t capacity = 0;
+        for (const auto &group : groups) {
+            const std::size_t output = group.first.second*suns.size()+group.first.first;
+            if (group.first.first >= suns.size() || group.first.second >= views.size())
+                throw std::runtime_error("invalid rough-sampling group index");
+            const std::size_t count = refine && !refine->fallback[output] ?
+                refine->active_cells[output].size()*ratio*ratio : options.rough_samples;
+            capacity += count*group.second.size();
+        }
+        expanded.reserve(capacity);
         for (std::map<GroupKey, std::vector<Candidate> >::const_iterator group =
                 groups.begin(); group != groups.end(); ++group) {
-            if (group->first.first >= suns.size() ||
-                    group->first.second >= views.size())
-                throw std::runtime_error("invalid rough-sampling group index");
+            const std::size_t output = group->first.second*suns.size()+group->first.first;
+            const bool subset = refine && !refine->fallback[output];
+            if (subset && refine->active_cells[output].empty())
+                continue;
             const Sun &sun = suns[group->first.first];
             const Viewpoint &view = views[group->first.second];
             std::vector<RoughCap> caps;
@@ -1794,15 +1837,16 @@ void expand_rough_candidates(std::vector<WorkChunk> &work,
                     options.rough_seed, cap.seed.time_index,
                     stable_vector_key(view.origin),
                     candidate_sampling_key(cap.seed));
+                const CapFrame frame(cap.seed.direction, cap.radius, rotation);
                 for (int row = 0; row < side; ++row)
                     for (int column = 0; column < side; ++column) {
-                        double disk_x, disk_y;
-                        concentric_disk((column+0.5)/side,
-                                        (row+0.5)/side,
-                                        disk_x, disk_y);
-                        const Vec3 direction = cap_sample_direction(
-                            cap.seed.direction, cap.radius, disk_x, disk_y,
-                            rotation);
+                        // Reject before computing direction, density or Guth index.
+                        // Keep all caps in the mixture, even in a partial grid.
+                        if (subset && !refine->active_cells[output].count(
+                                (row/ratio)*refine->medium_side + column/ratio))
+                            continue;
+                        const auto &xy = disk[row*side+column];
+                        const Vec3 direction = frame.sample(xy[0], xy[1]);
                         if (dot(direction, view.direction) <= kEpsilon)
                             continue;
 
@@ -1820,8 +1864,10 @@ void expand_rough_candidates(std::vector<WorkChunk> &work,
                         sample.rough_row = row;
                         sample.rough_column = column;
                         sample.rough_side = side;
-                        sample.position_index = guth_position_index(
-                            direction, view.direction, up);
+                        // Clustered rough sources use the final centroid's index.
+                        if (!options.cluster_rough_sources && !refine)
+                            sample.position_index = guth_position_index(
+                                direction, view.direction, up);
                         sample.solid_angle = 1.0/(
                             options.rough_samples*mixture_density);
                         expanded.push_back(sample);
@@ -2405,8 +2451,18 @@ DeduplicatedBuiltinRays deduplicate_builtin_rays(
     result.rays.reserve(candidates.size());
     result.unique_row_for_candidate.reserve(candidates.size());
     std::unordered_map<BuiltinRayKey, std::size_t, BuiltinRayKeyHash> rows;
-    rows.reserve(candidates.size());
+    // The target modifier is part of the identity. In ordered batches a
+    // completed sun can never match a later ray, so keep only its current
+    // block in the hash table. Unordered inputs retain the full lookup.
+    const bool by_sun = origin_reuse && std::is_sorted(
+        candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
+            return a.local_modifier < b.local_modifier;
+        });
+    if (origin_reuse && !by_sun)
+        rows.reserve(candidates.size());
     for (std::size_t i = 0; i < candidates.size(); ++i) {
+        if (by_sun && i && candidates[i].local_modifier != candidates[i-1].local_modifier)
+            rows.clear();
         const Viewpoint &view = views[candidates[i].view_index];
         SpecularContribRay ray;
 #ifdef _WIN32
@@ -2421,17 +2477,10 @@ DeduplicatedBuiltinRays deduplicate_builtin_rays(
             result.rays.push_back(ray);
             continue;
         }
-        const BuiltinRayKey key = builtin_ray_key(ray);
-        const std::unordered_map<BuiltinRayKey, std::size_t,
-            BuiltinRayKeyHash>::const_iterator found = rows.find(key);
-        if (found != rows.end()) {
-            result.unique_row_for_candidate.push_back(found->second);
-            continue;
-        }
-        const std::size_t row = result.rays.size();
-        rows.insert(std::make_pair(key, row));
-        result.rays.push_back(ray);
-        result.unique_row_for_candidate.push_back(row);
+        const auto entry = rows.emplace(builtin_ray_key(ray), result.rays.size());
+        if (entry.second)
+            result.rays.push_back(ray);
+        result.unique_row_for_candidate.push_back(entry.first->second);
     }
     return result;
 }
@@ -2960,8 +3009,6 @@ void evaluate_adaptive_rough_cells(
     const int medium_samples = options.rough_medium_samples;
     const int medium_side = static_cast<int>(std::sqrt(
         static_cast<double>(medium_samples)));
-    const int fine_side = static_cast<int>(std::sqrt(
-        static_cast<double>(options.rough_samples)));
     const RoughRawStage medium = trace_rough_stage_raw(
         seed_work, medium_samples, suns, views, up, mirror_materials,
         transparent_materials, options, builtin_backend);
@@ -3098,25 +3145,9 @@ void evaluate_adaptive_rough_cells(
     Options fine_options = options;
     fine_options.adaptive_rough_cells = false;
     std::vector<WorkChunk> fine_work = seed_work;
+    const RoughRefinement refinement = {medium_side, fallback, active_cells};
     expand_rough_candidates(
-        fine_work, suns, views, up, fine_options);
-    for (std::size_t batch = 0; batch < fine_work.size(); ++batch) {
-        std::vector<Candidate> selected;
-        for (std::size_t ray = 0;
-                ray < fine_work[batch].candidates.size(); ++ray) {
-            const Candidate &candidate = fine_work[batch].candidates[ray];
-            const std::size_t output = candidate.view_index*suns.size()+
-                                       candidate.time_index;
-            const int medium_row = candidate.rough_row*medium_side/fine_side;
-            const int medium_column =
-                candidate.rough_column*medium_side/fine_side;
-            if (fallback[output] || active_cells[output].count(
-                    medium_row*medium_side+medium_column))
-                selected.push_back(candidate);
-        }
-        fine_work[batch].candidates.swap(selected);
-        fine_work[batch].generated = fine_work[batch].candidates.size();
-    }
+        fine_work, suns, views, up, fine_options, &refinement);
     if (!fine_options.integrated_path_check) {
         const std::set<std::string> no_material_filter;
         const std::set<std::string> no_transparent_filter;
