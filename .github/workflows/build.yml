@@ -18,16 +18,16 @@ jobs:
             libgl1-mesa-dev libtiff-dev libx11-dev libxext-dev
 
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_HEADLESS=ON
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_HEADLESS=ON -DCMAKE_C_STANDARD=17
 
       - name: Build EIGCM commands
         run: >-
           cmake --build build --parallel
-          --target dcglare2 bsdf2reinhart ttsuncontrast
+          --target gendaymtx dcglare2 bsdf2reinhart ttsuncontrast
           specularcontrast directlobecontrast
 
       - name: Run scheduler tests
-        run: python3 -m unittest discover -s tests -v
+        run: EIGCM_TEST_BIN="$PWD/build/bin" python3 -m unittest discover -s tests -v
 
       - name: Validate manuscript configurations
         shell: bash
