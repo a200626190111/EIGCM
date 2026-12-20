@@ -326,6 +326,57 @@ set_stdout(const LUENT *le, void *p)
 }
 
 
+static void
+connect_child(int rval)
+{
+	if (rval != PIPE_BUF)
+		error(CONSISTENCY, "bad value from open_process()");
+				/* connect to child's output */
+	kida[nchild].infp = fdopen(kidpr[nchild].r, "rb");
+	if (kida[nchild].infp == NULL)
+		error(SYSTEM, "out of memory in in_rchild()");
+#if defined(_WIN32) || defined(_WIN64)
+	kid_h[nchild] = (HANDLE)_get_osfhandle(kidpr[nchild].r);
+	if (kid_h[nchild] == INVALID_HANDLE_VALUE)
+		error(SYSTEM, "bad child pipe handle");
+#endif
+	kida[nchild++].nr = 0;	/* mark as available */
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+/* The scheduler signals when its one-worker direct pass has exited.
+ * Only an ordinary, fixed-size daylight run can borrow that worker. */
+static HANDLE daylight_slot;
+
+static void
+start_win_worker(void)
+{
+	char *idstr = NULL;
+	char **av = worker_argv(nchild, &idstr);
+	int rval = open_process(&kidpr[nchild], av);
+	free(idstr);
+	free(av);
+	if (rval <= 0)
+		error(SYSTEM, "open_process() call failed");
+	connect_child(rval);
+}
+
+static void
+check_daylight_slot(void)
+{
+	DWORD state = WaitForSingleObject(daylight_slot, 0);
+	if (state == WAIT_TIMEOUT)
+		return;
+	CloseHandle(daylight_slot);
+	daylight_slot = NULL;
+	if (state != WAIT_OBJECT_0 || raysleft < (RNUMBER)nchild*accumulate)
+		return;
+	start_win_worker();
+	fprintf(stderr, "rcontrib: direct daylight finished, now using %d workers\n",
+			nchild);
+}
+#endif
+
 /* Start child processes if we can (call only once in parent!) */
 int
 in_rchild()
@@ -368,16 +419,14 @@ in_rchild()
 		if (!rc_result_ready)
 			error(SYSTEM, "cannot create render result event");
 	}
-	while (nchild < workers) {
-		{
-			char	*idstr = NULL;
-			char	**av = worker_argv(nchild, &idstr);
-			rval = open_process(&kidpr[nchild], av);
-			free(idstr);
-			free(av);
-		}
-		if (rval <= 0)
-			error(SYSTEM, "open_process() call failed");
+	if (workers < MAXPROCESS && xres <= 1 && yres > workers &&
+			accumulate > 1 && accumulate < MAXIQ && !rc_adaptive_accumulate) {
+		const char *slot = getenv("EIGCM_DAYLIGHT_SLOT");
+		if (slot && *slot)
+			daylight_slot = OpenEventA(SYNCHRONIZE, FALSE, slot);
+	}
+	while (nchild < workers)
+		start_win_worker();
 #else
 	while (nchild < nproc) {	/* fork until target reached */
 		errno = 0;
@@ -405,20 +454,9 @@ in_rchild()
 			}
 			return(1);	/* return "true" in child */
 		}
-#endif
-		if (rval != PIPE_BUF)
-			error(CONSISTENCY, "bad value from open_process()");
-					/* connect to child's output */
-		kida[nchild].infp = fdopen(kidpr[nchild].r, "rb");
-		if (kida[nchild].infp == NULL)
-			error(SYSTEM, "out of memory in in_rchild()");
-#if defined(_WIN32) || defined(_WIN64)
-		kid_h[nchild] = (HANDLE)_get_osfhandle(kidpr[nchild].r);
-		if (kid_h[nchild] == INVALID_HANDLE_VALUE)
-			error(SYSTEM, "bad child pipe handle");
-#endif
-		kida[nchild++].nr = 0;	/* mark as available */
+		connect_child(rval);
 	}
+#endif
 #ifdef getc_unlocked
 	for (rval = nchild; rval--; )	/* avoid mutex overhead */
 		flockfile(kida[rval].infp);
@@ -450,6 +488,10 @@ end_children(int immed)
 			error(WARNING, errmsg);
 	}
 #if defined(_WIN32) || defined(_WIN64)
+	if (daylight_slot) {
+		CloseHandle(daylight_slot);
+		daylight_slot = NULL;
+	}
 	if (rc_result_ready) {
 		CloseHandle(rc_result_ready);
 		rc_result_ready = NULL;
@@ -470,6 +512,8 @@ next_child_nq(int flushing)
 
 	for (;;) {
 		if (!flushing) {
+			if (daylight_slot)
+				check_daylight_slot();
 			for (i = nchild; i--;) {
 				if (!kida[i].nr)
 					return(i);

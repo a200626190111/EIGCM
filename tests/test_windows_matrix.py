@@ -54,6 +54,46 @@ class WindowsMatrixTests(unittest.TestCase):
             matrices.append(data)
         self.assertEqual(*matrices)
 
+    def test_daylight_worker_handoff(self):
+        import ctypes
+        from ctypes import wintypes
+        from unittest.mock import patch
+        import eigcm_scheduler as es
+
+        # Hold the total pass until the direct pass has completed, so even
+        # a tiny fixture exercises the handoff without timing assumptions.
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.OpenEventW.restype = wintypes.HANDLE
+        kernel.OpenEventW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        pipeline = es.native_pipeline
+
+        def run(line, cwd, env, log, flush):
+            name = env.get("EIGCM_DAYLIGHT_SLOT")
+            if name:
+                self.assertTrue(line.endswith("total.dmx"))
+                handle = kernel.OpenEventW(0x100000, False, name)  # SYNCHRONIZE
+                self.assertTrue(handle)
+                try:
+                    self.assertEqual(kernel.WaitForSingleObject(handle, 10000), 0)
+                finally:
+                    kernel.CloseHandle(handle)
+            pipeline(line, cwd, env, log, flush)
+
+        cmd = "rfluxmtx -h -u- -ff -ab 0 -c 8 -n {} send.rad sky.rad -i base.oct > {}.dmx"
+        step = es.Step("daylight_test", "test", "", cmd.format(2, "total") +
+                       "\n" + cmd.format(1, "direct"), [], pipeline_groups=(2,))
+        with patch.object(es, "native_pipeline", run):
+            for enabled in (False, True):
+                with (self.cwd / "pair.log").open("wb") as log:
+                    es.native_step(step, str(self.cwd), self.env, log, rebalance=enabled)
+                self.assertEqual(b"now using 3 workers" in (self.cwd / "pair.log").read_bytes(),
+                                 enabled)
+                self.assertEqual((self.cwd / "total.dmx").read_bytes(),
+                                 (self.cwd / "direct.dmx").read_bytes())
+                self.assertNotIn("EIGCM_DAYLIGHT_SLOT", self.env)
+
     def test_shared_sender_blocks(self):
         shape = (self.cwd / "send.rad").read_text()
         (self.cwd / "other.rad").write_text(

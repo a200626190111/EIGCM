@@ -1658,8 +1658,8 @@ class PlanBuilder:
         self.nproc = settings.getint("scene", "nproc", os.cpu_count() or 1)
         self.parallel_pairs = (os.name == "nt" and self.nproc >= 2 and
                                settings.getbool("runtime", "parallel_pairs", True))
-        # The direct daylight pass uses -ab 0, so leave most workers
-        # for the multi-bounce pass. Both view passes use the same settings.
+        # Initial split. Native Windows can reassign the direct worker
+        # once its pass ends. Both view passes use the same settings.
         self.daylight_workers = self.nproc - 1 if self.parallel_pairs else self.nproc
         self.direct_workers = 1 if self.parallel_pairs else self.nproc
         self.view_workers = self.nproc // 2 if self.parallel_pairs else self.nproc
@@ -2844,6 +2844,7 @@ def shell_invocation(shell: str, command: str) -> List[str]:
 def native_environment(plan: Plan) -> Dict[str, str]:
     """Keep PATH and Radiance library changes local to the subprocesses."""
     env = os.environ.copy()
+    env.pop("EIGCM_DAYLIGHT_SLOT", None)  # Private to one concurrent pair.
     root = Path(plan.execution_dir)
     home = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
     bins: List[str] = []
@@ -2925,7 +2926,7 @@ def split_daylight(path: Path, destinations: List[Path], bins: int) -> None:
 
 
 def native_daylight_pool(batch: List[Step], key: Tuple, bins: int, cwd: str,
-                         env: Mapping[str, str], log) -> None:
+                         env: Mapping[str, str], log, rebalance: bool = True) -> None:
     """A separate rcontrib session per pass, with workers reused across senders."""
     sky, scene, _, commands = key
     directory = host_path(batch[0].outputs[0]).parent
@@ -2937,7 +2938,7 @@ def native_daylight_pool(batch: List[Step], key: Tuple, bins: int, cwd: str,
         command = "\n".join(lines)
         log.write("# Daylight pool: " + ", ".join(s.step_id for s in batch) + "\n")
         log.write("$ " + command + "\n\n")
-        native_step(dataclasses.replace(batch[0], command=command), cwd, env, log)
+        native_step(dataclasses.replace(batch[0], command=command), cwd, env, log, rebalance)
         # A failed second pass must not publish a new first pass.
         for i, source in enumerate(packed):
             split_daylight(source, [Path(tmp) / Path(s.outputs[i]).name for s in batch], bins)
@@ -2946,7 +2947,37 @@ def native_daylight_pool(batch: List[Step], key: Tuple, bins: int, cwd: str,
                 (Path(tmp) / Path(output).name).replace(host_path(output))
 
 
-def native_step(step: Step, cwd: str, env: Mapping[str, str], log) -> None:
+def daylight_pair(pool: ThreadPoolExecutor, group: List[str], cwd: str,
+                  env: Mapping[str, str], log) -> bool:
+    """Release one tracing slot after the direct pass exits (Windows only)."""
+    # A serial rcontrib has no controller to receive another worker.
+    args = shlex.split(group[0])
+    if "-n" not in args or args[args.index("-n") + 1] == "1":
+        return False
+    # Use CPython's Windows event primitives so the portable package does
+    # not depend on a system libffi. Other runtimes keep the fixed split.
+    name = "Local\\EIGCM-daylight-" + os.urandom(16).hex()
+    try:
+        from _overlapped import CreateEvent, SetEvent
+        from _winapi import CloseHandle
+        slot = CreateEvent(None, True, False, name)
+    except (ImportError, OSError, TypeError):
+        return False
+    try:
+        total_env = dict(env, EIGCM_DAYLIGHT_SLOT=name)
+        total = pool.submit(native_pipeline, group[0], cwd, total_env, log, False)
+        try:
+            native_pipeline(group[1], cwd, env, log, False)
+            SetEvent(slot)
+        finally:
+            total.result()
+        return True
+    finally:
+        CloseHandle(slot)
+
+
+def native_step(step: Step, cwd: str, env: Mapping[str, str], log,
+                rebalance: bool = True) -> None:
     if not step.pipeline_groups:
         native_pipeline(step.command, cwd, env, log)
         return
@@ -2964,6 +2995,10 @@ def native_step(step: Step, cwd: str, env: Mapping[str, str], log) -> None:
             # Child processes write to the same inherited log handle. Flush
             # Python's buffered text only on the scheduler thread.
             log.flush()
+            if (rebalance and os.name == "nt"
+                    and step.step_id.startswith(("daylight_", "open_daylight_"))
+                    and daylight_pair(pool, group, cwd, env, log)):
+                continue
             futures = [pool.submit(native_pipeline, line, cwd, env, log, False)
                        for line in group]
             for future in futures:
@@ -3159,6 +3194,7 @@ def run_plan(
     started = time.time()
     pool_keys = {}
     pooled = {}
+    rebalance = os.name == "nt" and settings.getbool("runtime", "daylight_rebalance", True)
     if os.name == "nt" and settings.getbool("runtime", "daylight_pool", False):
         senders = {g.receiver for g in plan.groups if g.receiver_content and g.mode == "geometry"}
         pool_keys = {s.step_id: daylight_key(s, senders) for s in steps}
@@ -3191,14 +3227,14 @@ def run_plan(
                 if native:
                     if len(batch) > 1:
                         bins = 144 * settings.getint("radiance", "mf", 1)**2 + 1
-                        native_daylight_pool(batch, key, bins, plan.execution_dir, env, log)
+                        native_daylight_pool(batch, key, bins, plan.execution_dir, env, log, rebalance)
                         for other in batch[1:]:
                             pooled[other.step_id] = step.step_id
                             (log_dir / (other.step_id + ".log")).write_text(
                                 "Pooled with {}. See {}.log\n".format(step.step_id, step.step_id),
                                 encoding="utf-8")
                     else:
-                        native_step(step, plan.execution_dir, env, log)
+                        native_step(step, plan.execution_dir, env, log, rebalance)
                     return_code = 0
                 else:
                     runtime_command = step.command

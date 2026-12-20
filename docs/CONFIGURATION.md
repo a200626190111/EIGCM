@@ -156,7 +156,8 @@ pane orientations. To preserve local differences, define separate
 | `skip_preflight` | Skip executable discovery checks. |
 | `path_prepend` | Extra tool directories, separated by `:` on Linux and `;` on Windows. The portable Windows package finds its own bin and lib directories. |
 | `daylight_pool` | Windows only. Reuse workers across compatible generated geometry groups for each daylight pass. Default false. Use `--force` when changing this setting. |
-| `parallel_pairs` | On Windows, run independent pairs of weather, matrix and BSDF commands concurrently when `scene.nproc` is at least 2. Defaults to true. View passes each receive half the worker limit rounded down. One worker handles direct daylight and the rest handle total daylight. Set false to run each pass with the full budget. Use `--force` after changing the setting. |
+| `daylight_rebalance` | Native Windows only, default true. For parallel daylight passes with at least three workers, the total pass can use the freed slot once the direct pass exits. For example, 7 + 1 becomes 8 + 0. The per-record sample count stays fixed. Parallel sampling can vary across runs. Set false for the original fixed split. Use `--force` after changing this setting. |
+| `parallel_pairs` | On Windows, run independent pairs of weather, matrix and BSDF commands concurrently when `scene.nproc` is at least 2. Defaults to true. View passes each receive half the worker limit rounded down. One worker starts on direct daylight and the rest start on total daylight. Set false to run each pass with the full budget. Use `--force` after changing the setting. |
 | `reuse_xform` | Expand static xform file lists once for all octrees. Defaults to true on Windows and false on Linux. The expansion step tracks direct inputs and translated instances. Other scene files pass through unchanged. Use `--force` after toggling. |
 
 ## `[commands]`
