@@ -35,7 +35,15 @@ def package(build, archive, manifest):
             # Prefer the bundled gendaymtx and dcglare2 with time-window support.
             text = text.replace("path_prepend = ../../build/bin:/usr/local/bin", "path_prepend =")
             cfg.write_text(text, encoding="utf-8")
-        (dest / "README.txt").write_text("""EIGCM 0.3.9 | Linux x86-64
+        (dest / "README.txt").write_text("""EIGCM 0.3.10 | Linux x86-64
+
+Batch direct-sun calculations now share solar disk samples across views
+at the same eye position. Directions retain their own illuminance and
+glare weights. Very small openings and values near a glare threshold
+can give different results. To use per-view sampling, append
+`--no-share-sun` to `extra_args` in `[directlobecontrast]`.
+Rough reflections now skip unused fine directions earlier.
+Run with `--force` to refresh cached results after upgrading.
 
 Hourly DGP now includes a timestamped CSV. Add --set time.start=08:00
 --set time.end=18:00 to select daylight records from 08:00 up to 18:00

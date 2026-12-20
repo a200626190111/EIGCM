@@ -1,4 +1,4 @@
-# EIGCM 0.3.9 | Windows x64 preview
+# EIGCM 0.3.10 | Windows x64 preview
 
 Extract the entire archive into a writable folder such as D:\EIGCM.
 Keep eigcm.exe, _internal, bin, lib and cases together. No WSL, Bash,
@@ -27,6 +27,16 @@ files valid and use forward slashes inside configuration values. See
 docs/CONFIGURATION.md for automatic window groups and manual overrides.
 The scheduler accepts the same configuration on Linux. Embedded scene
 commands must be available on the target OS. The package includes xform.
+
+## Changes in 0.3.10
+
+Batch direct-sun calculations now share solar disk samples across views
+at the same eye position. Directions retain their own illuminance and
+glare weights. Very small openings and values near a glare threshold
+can give different results. To use per-view sampling, append
+`--no-share-sun` to `extra_args` in `[directlobecontrast]`.
+Rough reflections now skip unused fine directions earlier.
+Run with `--force` to refresh cached results after upgrading.
 
 ## Changes in 0.3.9
 

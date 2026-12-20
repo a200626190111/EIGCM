@@ -61,7 +61,7 @@ With standard hourly DGP output you get two files side by side.
 
 The calculation writes `time_steps.txt` and `index.mod` alongside the
 matrices. Keep these files when resuming. The CSV is omitted for the
-glare autonomy and contrast index options. Use the matching 0.3.9
+glare autonomy and contrast index options. Use the matching 0.3.10
 `gendaymtx` and `dcglare2` tools with this scheduler.
 
 ## `[workflow]`

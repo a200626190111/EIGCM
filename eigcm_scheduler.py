@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 
-VERSION = "0.3.9"
+VERSION = "0.3.10"
 
 MATERIAL_TYPES = {
     "plastic",
