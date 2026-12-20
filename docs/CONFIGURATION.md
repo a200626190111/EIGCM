@@ -27,6 +27,43 @@ eigcm run eigcm.cfg
 | `black_materials` | Matching black-interior material files. |
 | `scene` | One or more geometry files. |
 
+## Daily analysis window and timestamped results
+
+Add this optional section to the case configuration to evaluate the same
+local hours every day, including weekends.
+
+```ini
+[time]
+start = 08:00
+end = 18:00
+```
+
+The defaults are 00:00 and 24:00. Use the local clock printed in the WEA
+file. The start is included and the end is excluded. Times are resolved to
+minutes. Only records with the sun above the horizon are retained. For
+hourly data stamped at half past the hour, the example can include 08:30
+through 17:30. There is no interpolation or filling in of nighttime hours.
+A window must begin and end within one day. An empty selection stops the run.
+
+Both sky passes filter the records before matrix calculations. When changing
+the interval, start the run at the beginning. The scheduler detects changes
+to the time settings even with resume enabled. Precomputed annual matrices
+and any external occupancy file must match the selected daylight columns.
+
+With standard hourly DGP output you get two files side by side.
+
+- `dgp_annual.mtx` retains one row per view and one column per time.
+- `dgp_annual.csv` has one row per time, with `weather_index_0based`,
+  `month`, `day`, `local_time` and one DGP column per view. `DGP_view_1`
+  corresponds to the first viewpoint and direction in the view file.
+  The index counts data records in the original weather file, excluding
+  its header. With a custom matrix name the CSV uses the same stem.
+
+The calculation writes `time_steps.txt` and `index.mod` alongside the
+matrices. Keep these files when resuming. The CSV is omitted for the
+glare autonomy and contrast index options. Use the matching 0.3.9
+`gendaymtx` and `dcglare2` tools with this scheduler.
+
 ## `[workflow]`
 
 `quality` is `draft`, `balanced`, or `high`. The four bundled manuscript cases
@@ -186,7 +223,7 @@ solver. `extra_args` may adjust the validated adaptive-cell tolerances.
 
 `output` sets the final DGP matrix. `threshold` overrides the default source
 luminance threshold. `extra_args` appends standard evaluation options such as
-an occupancy schedule.
+an occupancy schedule (`-sf`, one value per retained time). Use `[time]` for daily hours. The legacy `-ss` and `-se` options assume continuous 24-hour data.
 
 ## Explicit window groups
 

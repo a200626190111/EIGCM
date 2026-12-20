@@ -177,6 +177,53 @@ append_window_group(WINDOW_GROUP_SPEC **groups, int *ngroups)
 	memset(group, 0, sizeof(WINDOW_GROUP_SPEC));
 	return(group);
 }
+
+/* Same precision as cm_write_glare, transposed for spreadsheet use. */
+static int
+write_time_csv(const char *index_path, const char *csv_path,
+		const float *values, int views, int steps)
+{
+	FILE *idx = fopen(index_path, "r"), *out = NULL;
+	int start, end, t, v, last = -1, ok = 0;
+	char line[128], extra;
+
+	if (!idx || !fgets(line, sizeof(line), idx) ||
+			sscanf(line, "# EIGCM %4d %4d", &start, &end) != 2)
+		goto done;
+	if ((out = fopen(csv_path, "w")) == NULL)
+		goto done;
+	fputs("weather_index_0based,month,day,local_time", out);
+	for (v = 0; v < views; v++)
+		fprintf(out, ",DGP_view_%d", v+1);
+	fputc('\n', out);
+	for (t = 0; t < steps; t++) {
+		int id, month, day, minute;
+		if (!fgets(line, sizeof(line), idx) ||
+				sscanf(line, "%9d %2d %2d %4d %c", &id, &month, &day, &minute, &extra) != 4 ||
+				id <= last || month < 1 || month > 12 || day < 1 || day > 31 ||
+				minute < start || (minute >= end && !(minute == 1440 && !start && end == 1440)))
+			goto done;
+		last = id;
+		fprintf(out, "%d,%d,%d,%02d:%02d", id, month, day, minute/60, minute%60);
+		for (v = 0; v < views; v++)
+			fprintf(out, ",%.6e", values[(size_t)v*steps + t]);
+		if (fputc('\n', out) == EOF)
+			goto done;
+	}
+	ok = fgetc(idx) == EOF && !ferror(idx) && !ferror(out);
+done:
+	if (idx)
+		fclose(idx);
+	if (out && fclose(out) != 0)
+		ok = 0;
+	if (!ok) {
+		if (out)
+			remove(csv_path);
+		fprintf(stderr, "%s: cannot write '%s' with %d timestamps from '%s'\n",
+				progname, csv_path, steps, index_path);
+	}
+	return ok;
+}
 #endif
 
 int
@@ -205,6 +252,7 @@ main(int argc, char *argv[])
 	const char **cross_paths = NULL;
 	int	ncross = 0;
 	int	contrast_index_output = 0;
+	const char *time_index = NULL, *dgp_csv = NULL;
 	char	*suns_rad_path = NULL;
 	WINDOW_GROUP_SPEC *window_groups = NULL;
 	WINDOW_GROUP_SPEC *current_group = NULL;
@@ -401,6 +449,13 @@ main(int argc, char *argv[])
 				visible_sun_path = argv[++a];
 			} else if (!strcmp(argv[a], "-wSpecularContrast")) {
 				specular_contrast_path = argv[++a];
+			} else if (!strcmp(argv[a], "-wTimeCSV")) {
+				if (a+2 >= argc || dgp_csv)
+					goto userr;
+				time_index = argv[++a];
+				dgp_csv = argv[++a];
+				if (!strcmp(time_index, dgp_csv))
+					goto userr;
 			} else if (!strcmp(argv[a], "-wContrastIndex")) {
 				contrast_index_output = 1;
 			} else if (!strcmp(argv[a], "-wCrossTermSamples")) {
@@ -436,6 +491,8 @@ main(int argc, char *argv[])
 			fine_residual_view_path || fine_residual_path ||
 			nwindow_groups;
 	if (ncross && (!replacement_mode || !specular_contrast_path))
+		goto userr;
+	if (dgp_csv && (!replacement_mode || contrast_index_output || dgp_limit >= 0))
 		goto userr;
 	if (contrast_index_output && (!replacement_mode || dgp_limit >= 0))
 		goto userr;
@@ -845,6 +902,9 @@ main(int argc, char *argv[])
 			}
 #ifdef DC_GLARE
 			if (dgp_values) { /* Write glare autonomy */
+				if (dgp_csv && !write_time_csv(time_index, dgp_csv, dgp_values,
+						rmtx->nrows, rmtx->ncols))
+					return(1);
 				cm_write_glare(dgp_values, rmtx->nrows, dgp_limit < 0 ? rmtx->ncols : 1, outfmt, ofp);
 				free(dgp_values);
 				//TIMER(timer, "write");
@@ -868,6 +928,7 @@ main(int argc, char *argv[])
 	return(0);
 userr:
 #ifdef DC_GLARE
+	fprintf(stderr, "Hourly DGP with timestamps: add -wTimeCSV time_steps.txt dgp.csv\n");
 	fprintf(stderr, "Usage: %s [-n nsteps][-i{f|d|h}][-o{f|d}][-l limit][-b threshold][-wr window.rad][{-sf occupancy|-ss start -se end}]{-vf views [-vi{f|d}]|-vd x y z}[-vu x y z] DCdirect DCtotal [skyf]\n",
 		progname);
 	fprintf(stderr, "   or: %s [-n nsteps][-i{f|d|h}][-o{f|d}][-l limit][-b threshold][-wr window.rad][{-sf occupancy|-ss start -se end}]{-vf views [-vi{f|d}]|-vd x y z}[-vu x y z] DCdirect Vspec Tbsdf Dmat.dat [skyf]\n",

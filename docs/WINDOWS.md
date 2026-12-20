@@ -1,4 +1,4 @@
-# EIGCM 0.3.8 | Windows x64 preview
+# EIGCM 0.3.9 | Windows x64 preview
 
 Extract the entire archive into a writable folder such as D:\EIGCM.
 Keep eigcm.exe, _internal, bin, lib and cases together. No WSL, Bash,
@@ -27,6 +27,20 @@ files valid and use forward slashes inside configuration values. See
 docs/CONFIGURATION.md for automatic window groups and manual overrides.
 The scheduler accepts the same configuration on Linux. Embedded scene
 commands must be available on the target OS. The package includes xform.
+
+## Changes in 0.3.9
+
+The hourly DGP matrix now has a matching CSV with local dates, times and
+one column for each view. To select a daily time range, edit `[time]` in
+the case configuration or set both limits on the command line.
+
+```powershell
+.\eigcm.exe run cases\C3-electrochromic\demo.cfg --set time.start=10:30 --set time.end=12:30
+```
+
+This example includes 10:30 and 11:30. The end time is excluded.
+Open `cases\C3-electrochromic\output_demo\dgp_annual.csv` to check the two
+rows. Without overrides, the demo runs all three times as before.
 
 ## Changes in 0.3.8
 

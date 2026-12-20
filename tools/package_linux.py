@@ -31,9 +31,15 @@ def package(build, archive, manifest):
         exe.write_text((ROOT / "eigcm_scheduler.py").read_text(encoding="utf-8"), encoding="utf-8")
         exe.chmod(0o755)
         for cfg in list((dest / "cases").glob("C*/*.cfg")) + [dest / "eigcm_scheduler_example.cfg"]:
-            cfg.write_text(cfg.read_text(encoding="utf-8").replace("shell = bash", "shell = native"),
-                           encoding="utf-8")
-        (dest / "README.txt").write_text("""EIGCM 0.3.8 | Linux x86-64
+            text = cfg.read_text(encoding="utf-8").replace("shell = bash", "shell = native")
+            # Prefer the bundled gendaymtx and dcglare2 with time-window support.
+            text = text.replace("path_prepend = ../../build/bin:/usr/local/bin", "path_prepend =")
+            cfg.write_text(text, encoding="utf-8")
+        (dest / "README.txt").write_text("""EIGCM 0.3.9 | Linux x86-64
+
+Hourly DGP now includes a timestamped CSV. Add --set time.start=08:00
+--set time.end=18:00 to select daylight records from 08:00 up to 18:00
+exclusive every day.
 
 directlobecontrast reads its diagnostic environment switches once at
 process startup. Sampling settings remain unchanged.

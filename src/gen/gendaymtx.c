@@ -82,6 +82,7 @@ static const char RCSid[] = "$Id$";
 /* Include files */
 #define	_USE_MATH_DEFINES
 #include <stdlib.h>
+#include <string.h>
 #include <ctype.h>
 #include "platform.h"
 #include "rtmath.h"
@@ -333,6 +334,9 @@ main(int argc, char *argv[])
 	int	mtx_offset;
 	int	i, j;
 	int timeid = 0;
+	int start_min = 0, end_min = 1440;
+	const char *time_path = NULL;
+	FILE *time_fp = NULL;
 	
 	double	timeinterval = 0;
 
@@ -340,6 +344,19 @@ main(int argc, char *argv[])
 					/* get options */
 	for (i = 1; i < argc && argv[i][0] == '-'; i++)
 		switch (argv[i][1]) {
+		case '-':
+			if (!strcmp(argv[i], "--time-window") && i+2 < argc) {
+				char tail;
+				if (sscanf(argv[i+1], "%4d%c", &start_min, &tail) != 1 ||
+						sscanf(argv[i+2], "%4d%c", &end_min, &tail) != 1 ||
+						start_min < 0 || end_min > 1440 || start_min >= end_min)
+					goto userr;
+				i += 2;
+			} else if (!strcmp(argv[i], "--time-index") && i+1 < argc) {
+				time_path = argv[++i];
+			} else
+				goto userr;
+			break;
 		case 'g':			/* ground reflectance */
 			grefl[0] = atof(argv[++i]);
 			grefl[1] = atof(argv[++i]);
@@ -526,11 +543,20 @@ main(int argc, char *argv[])
 	mtx_data = resize_dmatrix(mtx_data, tstorage=2, nskypatch);
 	dpthist[0] = -100;
 					/* process each time step in tape */
-	int timeindex = 0;
+	if (time_path) {
+		time_fp = fopen(time_path, "w");
+		if (!time_fp) {
+			fprintf(stderr, "%s: cannot write %s\n", progname, time_path);
+			exit(1);
+		}
+		fprintf(time_fp, "# EIGCM %d %d\n", start_min, end_min);
+	}
 	while ((j = EPWread(epw, &erec)) > 0) {
 		const int	mo = erec.date.month+1;
 		const int	da = erec.date.day;
 		const double	hr = erec.date.hour;
+		const int minute = (int)(hr*60. + .5);
+		const int record = timeid++;
 		double		sda, sta, st;
 		int		sun_in_sky;
 					/* 3-hour dew point temp */
@@ -547,6 +573,11 @@ main(int argc, char *argv[])
 			leap_day = 1;
 		} else
 			julian_date = jdate(mo, da) + leap_day;
+		/* Keep the original row numbering and leap-day/dew-point history.
+		 * Use the weather clock, before the conversion to solar time. */
+		if ((start_min || end_min != 1440) &&
+				(minute < start_min || minute >= end_min))
+			continue;
 		sda = sdec(julian_date);
 		sta = stadj(julian_date);
 		st = hr + sta;
@@ -560,10 +591,9 @@ main(int argc, char *argv[])
 		altitude = salt(sda, st);
 		sun_in_sky = (altitude > -DegToRad(SUN_ANG_DEG/2.));
 		if (sun_hours_only & !sun_in_sky)
-		{
-			timeid++;
 			continue;	/* skipping nighttime points */
-		}
+		if (time_fp && fprintf(time_fp, "%d %d %d %d\n", record, mo, da, minute) < 0)
+			goto writerr;
 		azimuth = sazi(sda, st) + PI - DegToRad(rotation);
 
 		switch (epw->isWEA) {		/* translate units */
@@ -595,7 +625,6 @@ main(int argc, char *argv[])
 			mtx_data = resize_dmatrix(mtx_data, tstorage, nskypatch);
 		}
 		ntsteps++;		/* keep count of time steps */
-		timeid++;
 		if (dir+dif <= 1e-4) {	/* effectively nighttime? */
 			if (!avgSky | !mtx_offset)
 				memset(mtx_data+mtx_offset, 0,
@@ -603,7 +632,7 @@ main(int argc, char *argv[])
 					/* output black sun? */
 			if (sunsfp && sun_in_sky)
 				OutputSun(solar_minute(julian_date, hr), 0,
-					sunsfp, modsfp, sunsgfp, Idfp, timeid - 1);
+					sunsfp, modsfp, sunsgfp, Idfp, record);
 			continue;
 		}
 		if (!sun_in_sky && dir > (input==1 ? 20. : 20.*WHTEFFICACY))
@@ -626,10 +655,9 @@ main(int argc, char *argv[])
 		if (sunsfp && sun_in_sky) {
 			//fprintf(stderr,"%d", nstored);
 			OutputSun(solar_minute(julian_date, hr), 1,
-				sunsfp, modsfp, sunsgfp, Idfp, timeid - 1);
+				sunsfp, modsfp, sunsgfp, Idfp, record);
 		}
 
-		//timeindex++;
 
 		if (avgSky < 0)		/* no matrix? */
 			continue;
@@ -649,6 +677,8 @@ main(int argc, char *argv[])
 		exit(1);
 	}
 	EPWclose(epw); epw = NULL;
+	if (time_fp && fclose(time_fp) == EOF)
+		goto writerr;
 	if (!ntsteps) {
 		fprintf(stderr, "%s: no valid time steps on input\n", progname);
 		exit(1);
@@ -725,7 +755,7 @@ alldone:
 		fprintf(stderr, "%s: done.\n", progname);
 	exit(0);
 userr:
-	fprintf(stderr, "Usage: %s [-v][-h][-A][-d|-s|-n][-u][-D file [-M modfile]][-r deg][-m N][-g r g b][-c r g b][-o{f|d}][-O{0|1}] [tape.wea]\n",
+	fprintf(stderr, "Usage: %s [-v][-h][-A][-d|-s|-n][-u][--time-window start_min end_min][--time-index file][-D file [-M modfile]][-r deg][-m N][-g r g b][-c r g b][-o{f|d}][-O{0|1}] [tape.wea]\n",
 			progname);
 	exit(1);
 fmterr:

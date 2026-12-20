@@ -26,6 +26,10 @@ release; the exposed options correspond to the validated workflow.
 - `ttsuncontrast`: resolves compact non-diffuse TensorTree/BSDF/aBSDF peaks.
 - `bsdf2reinhart`: resamples BSDF transmission to a Reinhart basis.
 
+Hourly runs produce both `dgp_annual.mtx` and a timestamped
+`dgp_annual.csv`. Use `--set time.start=08:00 --set time.end=18:00` to
+select [daily hours](docs/CONFIGURATION.md#daily-analysis-window-and-timestamped-results).
+
 ## Platform
 
 Linux x86-64 and the native Windows x64 preview share the same scheduler

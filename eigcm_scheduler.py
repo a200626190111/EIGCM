@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 
-VERSION = "0.3.8"
+VERSION = "0.3.9"
 
 MATERIAL_TYPES = {
     "plastic",
@@ -1606,6 +1606,31 @@ def static_xform_inputs(scene: Path, cwd: Path) -> Optional[Tuple[List[str], Lis
     return sources, dependencies
 
 
+def daily_window(settings: Settings) -> Tuple[int, int]:
+    """Local weather clock minutes, start inclusive and end exclusive."""
+    def minute(key, default):
+        value = settings.get("time", key, default)
+        if key == "end" and value == "24:00":
+            return 1440
+        if not re.fullmatch(r"(?:[01]?[0-9]|2[0-3]):[0-5][0-9]", value):
+            raise SchedulerError("time.{} must be HH:MM, got {!r}".format(key, value))
+        h, m = map(int, value.split(":"))
+        return 60 * h + m
+
+    start, end = minute("start", "00:00"), minute("end", "24:00")
+    if start >= end:
+        raise SchedulerError("time.start must be earlier than time.end on the same day")
+    return start, end
+
+
+def matching_time_index(path: Path, window: Tuple[int, int]) -> bool:
+    try:
+        with path.open("rb") as f:
+            return f.readline(80).strip() == b"# EIGCM %d %d" % window
+    except FileNotFoundError:
+        return False
+
+
 class PlanBuilder:
     def __init__(
         self,
@@ -1649,6 +1674,9 @@ class PlanBuilder:
             )
         self.mf = settings.getint("radiance", "mf", 1)
         self.nsky = 144 * self.mf * self.mf + 1
+        self.window = daily_window(settings)
+        self.time_index = self.p("time_steps.txt")
+        self.skies = [self.p(name.format(self.mf)) for name in ("sky_mf{}.smx", "sky_direct_mf{}.smx")]
         self.photometric = settings.get("radiance", "photometric_weights", "47.4 119.9 11.6")
         if len(split_config_list(self.photometric)) != 3:
             raise SchedulerError("radiance.photometric_weights must contain three values")
@@ -1750,15 +1778,16 @@ class PlanBuilder:
 
     def add_weather(self) -> None:
         gendaymtx = self.s.command("gendaymtx")
-        sky = self.p("sky_mf{}.smx".format(self.mf))
-        direct = self.p("sky_direct_mf{}.smx".format(self.mf))
+        sky, direct = self.skies
         suns = self.p("suns.rad")
         sunmods = self.p("suns.mod")
         sunsglow = self.p("sunsglow.rad")
         index = self.p("index.mod")
-        command = """{cmd} -u -of -D {suns} -M {mods} -G {glow} -I {index} -m {mf} {wea} > {sky}
-{cmd} -u -m {mf} -d {wea} > {direct}""".format(
+        command = """{cmd} -u --time-window {window} --time-index {times} -of -D {suns} -M {mods} -G {glow} -I {index} -m {mf} {wea} > {sky}
+{cmd} -u --time-window {window} -m {mf} -d {wea} > {direct}""".format(
             cmd=q(gendaymtx),
+            window="{} {}".format(*self.window),
+            times=q(self.time_index),
             suns=q(suns),
             mods=q(sunmods),
             glow=q(sunsglow),
@@ -1771,9 +1800,10 @@ class PlanBuilder:
         self.add(
             "weather",
             "prepare",
-            "Generate annual all-sky and direct-sun matrices",
+            "Generate sky matrices for daylight records in [{:02d}:{:02d}, {:02d}:{:02d})".format(
+                *divmod(self.window[0], 60), *divmod(self.window[1], 60)),
             command,
-            [sky, direct, suns, sunmods],
+            [sky, direct, suns, sunmods, index, self.time_index],
             [self.weather],
             [gendaymtx],
             pipeline_groups=(2,),
@@ -1866,8 +1896,7 @@ class PlanBuilder:
         total = self.p("Ev_total.mtx")
         direct = self.p("Ev_direct_coarse.mtx")
         background = self.p("Ev_background.mtx")
-        sky = self.p("sky_mf{}.smx".format(self.mf))
-        direct_sky = self.p("sky_direct_mf{}.smx".format(self.mf))
+        sky, direct_sky = self.skies
         weights = " ".join(self.photometric.split())
 
         if self.decision.ev_strategy == "path_components":
@@ -2143,7 +2172,7 @@ class PlanBuilder:
             "Evaluate annual window-group luminance matrices for {}".format(group.name),
             command,
             [total, direct],
-            [total_d, direct_d],
+            [total_d, direct_d] + self.skies,
             [dctimestep],
             pipeline_groups=(2,),
         )
@@ -2229,7 +2258,7 @@ class PlanBuilder:
             ),
             command,
             [total, nondiffuse],
-            [tall, tdiff, total_d, direct_d],
+            [tall, tdiff, total_d, direct_d] + self.skies,
             [rmtxop, dctimestep],
             pipeline_groups=(1, 2, 2, 1, 1),
         )
@@ -2613,11 +2642,24 @@ class PlanBuilder:
             for sample_file in sample_files:
                 parts.extend(["-wCrossTermSamples", q(sample_file)])
         extra = self.s.get("dcglare2", "extra_args", "")
+        try:
+            options = shlex.split(extra)
+        except ValueError as exc:
+            raise SchedulerError("Invalid dcglare2.extra_args: {}".format(exc)) from exc
+        if "-ss" in options or "-se" in options:
+            raise SchedulerError("Use [time] start and end for daylight-only matrices instead of -ss/-se")
+        outputs = [output]
+        if "-l" not in options and "-wContrastIndex" not in options:
+            csv_path = os.path.splitext(output)[0] + ".csv"
+            if os.path.normcase(csv_path) == os.path.normcase(output):
+                raise SchedulerError("dcglare2.output must name the matrix, not a CSV file")
+            parts.extend(["-wTimeCSV", q(self.time_index), q(csv_path)])
+            outputs.append(csv_path)
         if extra:
             parts.append(extra)
         parts.extend([q(ev), ">", q(output)])
         command = (" " + "\\" + "\n  ").join(parts)
-        inputs = [self.views, ev] + ([contrast] + sample_files if contrast else [])
+        inputs = [self.views, ev, self.time_index] + ([contrast] + sample_files if contrast else [])
         for result in self._group_results.values():
             inputs.extend([result["vtotal"], result["tds_total"]])
             if contrast:
@@ -2627,7 +2669,7 @@ class PlanBuilder:
             "evaluate",
             "Calculate annual DGP from the coarse field and explicit source terms",
             command,
-            [output],
+            outputs,
             inputs,
             [tool],
         )
@@ -3099,6 +3141,13 @@ def run_plan(
         env["PATH"] = path_prepend + os.pathsep + env.get("PATH", "")
     steps = selected_steps(plan.steps, from_step, until_step)
     check_external_inputs(plan, steps)
+    # File timestamps alone cannot detect a changed [time] override.
+    if any(s.step_id == "weather" for s in plan.steps):
+        clock = host_path(plan.output_dir) / "time_steps.txt"
+        if not matching_time_index(clock, daily_window(settings)):
+            if not any(s.step_id == "weather" for s in steps):
+                raise SchedulerError("Missing or changed daily window. Run from the weather step first.")
+            force = True
     if native and not settings.getbool("runtime", "skip_preflight", False):
         missing = sorted({tool for step in steps for tool in step.tools
                           if tool != "awk" and not shutil.which(tool, path=env["PATH"])})
