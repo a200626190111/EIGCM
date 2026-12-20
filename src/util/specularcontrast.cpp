@@ -1769,11 +1769,28 @@ struct RoughRefinement {
     const std::vector<std::set<int> > &active_cells;
 };
 
-void expand_rough_candidates(std::vector<WorkChunk> &work,
+// The normal path needs full candidates for filtering and medium-cell
+// selection. The integrated fine pass can emit compact per-view weights.
+struct ExpandedGrid {
+    std::vector<Candidate> samples;
+    void reserve(std::size_t n) { samples.reserve(n); }
+    void begin_cap(const Candidate &, const Vec3 &, double, double, int) {}
+    Vec3 direction(const CapFrame &frame, int, const std::array<double, 2> &xy)
+    {
+        return frame.sample(xy[0], xy[1]);
+    }
+    void emit(const Candidate &sample, int, const Viewpoint &)
+    {
+        samples.push_back(sample);
+    }
+};
+
+template<class Grid, class Consume>
+void visit_rough_candidates(std::vector<WorkChunk> &work,
                              const std::vector<Sun> &suns,
                              const std::vector<Viewpoint> &views,
                              const Vec3 &up, const Options &options,
-                             const RoughRefinement *refine = nullptr)
+                             const RoughRefinement *refine, Consume consume)
 {
     if (options.rough_samples <= 0)
         return;
@@ -1798,7 +1815,7 @@ void expand_rough_candidates(std::vector<WorkChunk> &work,
                             candidate.view_index)].push_back(candidate);
         }
 
-        std::vector<Candidate> expanded;
+        Grid expanded;
         // Reserve the selected cells only. The view hemisphere can still
         // clip some of them. No second vector of filtered rays is needed.
         std::size_t capacity = 0;
@@ -1838,6 +1855,10 @@ void expand_rough_candidates(std::vector<WorkChunk> &work,
                     stable_vector_key(view.origin),
                     candidate_sampling_key(cap.seed));
                 const CapFrame frame(cap.seed.direction, cap.radius, rotation);
+                Candidate sample = cap.seed;
+                sample.rough_side = side;
+                expanded.begin_cap(cap.seed, view.origin, cap.radius, rotation,
+                                   options.rough_samples);
                 for (int row = 0; row < side; ++row)
                     for (int column = 0; column < side; ++column) {
                         // Reject before computing direction, density or Guth index.
@@ -1845,8 +1866,8 @@ void expand_rough_candidates(std::vector<WorkChunk> &work,
                         if (subset && !refine->active_cells[output].count(
                                 (row/ratio)*refine->medium_side + column/ratio))
                             continue;
-                        const auto &xy = disk[row*side+column];
-                        const Vec3 direction = frame.sample(xy[0], xy[1]);
+                        const int index = row*side+column;
+                        const Vec3 direction = expanded.direction(frame, index, disk[index]);
                         if (dot(direction, view.direction) <= kEpsilon)
                             continue;
 
@@ -1859,24 +1880,32 @@ void expand_rough_candidates(std::vector<WorkChunk> &work,
                             throw std::runtime_error(
                                 "invalid rough-cap mixture density");
 
-                        Candidate sample = cap.seed;
                         sample.direction = direction;
                         sample.rough_row = row;
                         sample.rough_column = column;
-                        sample.rough_side = side;
-                        // Clustered rough sources use the final centroid's index.
+                        sample.solid_angle = 1.0/(options.rough_samples*mixture_density);
                         if (!options.cluster_rough_sources && !refine)
                             sample.position_index = guth_position_index(
                                 direction, view.direction, up);
-                        sample.solid_angle = 1.0/(
-                            options.rough_samples*mixture_density);
-                        expanded.push_back(sample);
+                        expanded.emit(sample, index, view);
                     }
             }
         }
-        work[batch].candidates.swap(expanded);
-        work[batch].generated = work[batch].candidates.size();
+        consume(work[batch], expanded);
     }
+}
+
+void expand_rough_candidates(std::vector<WorkChunk> &work,
+                             const std::vector<Sun> &suns,
+                             const std::vector<Viewpoint> &views,
+                             const Vec3 &up, const Options &options,
+                             const RoughRefinement *refine = nullptr)
+{
+    visit_rough_candidates<ExpandedGrid>(work, suns, views, up, options, refine,
+        [](WorkChunk &chunk, ExpandedGrid &grid) {
+            chunk.candidates.swap(grid.samples);
+            chunk.generated = chunk.candidates.size();
+        });
 }
 
 struct SurfaceHit {
@@ -2443,6 +2472,99 @@ BuiltinRayKey builtin_ray_key(const SpecularContribRay &ray)
     return key;
 }
 
+// For a given sun the same cap can occur in several view hemispheres.
+// Assign rows on first visible use to preserve the renderer's sample order.
+// The per-sun ray table also handles exact coincidences across distinct caps.
+struct SharedFineGrid {
+    static constexpr std::size_t no_row = std::numeric_limits<std::size_t>::max();
+    struct Span {
+        Candidate seed;
+        std::size_t first;
+    };
+    struct Weight {
+        std::size_t row;
+        double omega;
+    };
+    std::vector<Span> spans;
+    std::vector<Weight> weights;
+    std::vector<SpecularContribRay> rays;
+
+    typedef std::tuple<Vec3, Vec3, double, double, unsigned int, std::size_t> CapKey;
+    std::map<CapKey, std::vector<std::size_t> > grids;
+    std::vector<std::size_t> *cells = nullptr;
+    // Store indices only. The complete ray is already in rays. Linear probing
+    // compares the full key on collision and keeps the load at most one half.
+    std::vector<std::size_t> rows;
+    std::size_t first_ray = 0;
+
+    std::size_t &lookup(const SpecularContribRay &ray)
+    {
+        const auto key = builtin_ray_key(ray);
+        const std::size_t mask = rows.size()-1;
+        std::size_t slot = BuiltinRayKeyHash()(key) & mask;
+        while (rows[slot] != no_row && !(builtin_ray_key(rays[rows[slot]]) == key))
+            slot = (slot+1) & mask;
+        return rows[slot];
+    }
+
+    void reserve(std::size_t n)
+    {
+        weights.reserve(n);
+        rays.reserve(n);
+    }
+
+    void begin_cap(const Candidate &seed, const Vec3 &origin, double radius,
+                   double rotation, int count)
+    {
+        if (!spans.empty() && spans.back().seed.time_index != seed.time_index) {
+            first_ray = rays.size();
+            std::fill(rows.begin(), rows.end(), no_row);
+            grids.clear();
+        }
+        spans.push_back({seed, weights.size()});
+        cells = &grids[CapKey(origin, seed.direction, radius, rotation,
+                             seed.reflection_orders, seed.local_modifier)];
+        if (cells->empty())
+            cells->assign(count, no_row);
+    }
+
+    Vec3 direction(const CapFrame &frame, int index,
+                   const std::array<double, 2> &xy) const
+    {
+        const std::size_t row = (*cells)[index];
+        return row == no_row ? frame.sample(xy[0], xy[1]) : rays[row].direction;
+    }
+
+    void emit(const Candidate &sample, int index, const Viewpoint &view)
+    {
+        std::size_t &row = (*cells)[index];
+        if (row == no_row) {
+            if (rays.size()-first_ray >= rows.size()/2) {
+                rows.assign(std::max<std::size_t>(128, 2*rows.size()), no_row);
+                for (std::size_t i = first_ray; i < rays.size(); ++i)
+                    lookup(rays[i]) = i;
+            }
+            SpecularContribRay ray;
+            ray.origin = view.origin;
+            ray.direction = sample.direction;
+            ray.target_modifier = sample.local_modifier;
+            ray.reflection_orders = sample.reflection_orders;
+#ifdef _WIN32
+            ray.sample_index = static_cast<unsigned int>(rays.size());
+#endif
+            auto &slot = lookup(ray);
+            if (slot == no_row) {
+                slot = rays.size();
+                rays.push_back(ray);
+            }
+            row = slot;
+        }
+        weights.push_back({row, sample.solid_angle});
+    }
+};
+
+constexpr std::size_t SharedFineGrid::no_row;
+
 DeduplicatedBuiltinRays deduplicate_builtin_rays(
     const std::vector<Candidate> &candidates,
     const std::vector<Viewpoint> &views, bool origin_reuse)
@@ -2567,6 +2689,11 @@ std::vector<std::vector<float> > trace_builtin_batches(
 }
 #endif
 
+double rgb_luminance(double r, double g, double b)
+{
+    return kLuminousEfficacy*(kBrightness[0]*r + kBrightness[1]*g + kBrightness[2]*b);
+}
+
 double candidate_luminance(const WorkChunk &work,
                            const Candidate &candidate, std::size_t ray,
                            const std::vector<float> &values,
@@ -2583,8 +2710,7 @@ double candidate_luminance(const WorkChunk &work,
     if (baseline)
         for (int component = 0; component < 3; ++component)
             rgb[component] -= (*baseline)[offset+component];
-    return kLuminousEfficacy*(kBrightness[0]*rgb[0] +
-        kBrightness[1]*rgb[1] + kBrightness[2]*rgb[2]);
+    return rgb_luminance(rgb[0], rgb[1], rgb[2]);
 }
 
 struct BaselineSelection {
@@ -2997,6 +3123,58 @@ RoughRawStage trace_rough_stage_raw(
     return result;
 }
 
+#ifdef SPECULARCONTRIB_BUILTIN_RCONTRIB
+bool has_shared_rough_origin(const std::vector<WorkChunk> &work,
+                             const std::vector<Viewpoint> &views)
+{
+    std::set<std::size_t> visited;
+    std::set<Vec3> origins;
+    for (const auto &chunk : work)
+        for (const auto &seed : chunk.candidates)
+            if (visited.insert(seed.view_index).second &&
+                    !origins.insert(views[seed.view_index].origin).second)
+                return true;
+    return false;
+}
+
+void trace_shared_fine_grid(
+    SpecularRcontribBackend &backend, const WorkChunk &chunk,
+    const SharedFineGrid &grid, const std::vector<Viewpoint> &views,
+    const Options &options, std::vector<double> &contrast,
+    std::vector<double> &illuminance, std::size_t nsteps,
+    std::map<RoughSourceKey, RoughSourceAccumulator> &rough_sources)
+{
+    if (grid.rays.empty())
+        return;
+    std::vector<std::string> modifiers;
+    modifiers.reserve(chunk.suns.size());
+    for (const auto &sun : chunk.suns)
+        modifiers.push_back(sun.second.modifier);
+    const auto rgb = backend.trace(modifiers, grid.rays);
+    if (rgb.size() != 3*grid.rays.size())
+        throw std::runtime_error("incomplete shared rough ray results");
+    std::vector<double> luminance(grid.rays.size());
+    for (std::size_t i = 0; i < grid.rays.size(); ++i)
+        luminance[i] = rgb_luminance(rgb[3*i], rgb[3*i+1], rgb[3*i+2]);
+    // Replay in the original order. Clipping and mixture weights differ by view.
+    for (std::size_t i = 0; i < grid.spans.size(); ++i) {
+        Candidate sample = grid.spans[i].seed;
+        const std::size_t end = i+1 < grid.spans.size() ?
+            grid.spans[i+1].first : grid.weights.size();
+        for (std::size_t j = grid.spans[i].first; j < end; ++j) {
+            const auto &weight = grid.weights[j];
+            const double value = luminance[weight.row];
+            if (value <= 0.0 && value <= options.threshold)
+                continue;
+            sample.direction = grid.rays[weight.row].direction;
+            sample.solid_angle = weight.omega;
+            accumulate_candidate_outputs(sample, value, views, options,
+                contrast, illuminance, nsteps, &rough_sources);
+        }
+    }
+}
+#endif
+
 void evaluate_adaptive_rough_cells(
     const std::vector<WorkChunk> &seed_work,
     const RoughPilotStats &pilot, const std::vector<Sun> &suns,
@@ -3146,42 +3324,63 @@ void evaluate_adaptive_rough_cells(
     fine_options.adaptive_rough_cells = false;
     std::vector<WorkChunk> fine_work = seed_work;
     const RoughRefinement refinement = {medium_side, fallback, active_cells};
-    expand_rough_candidates(
-        fine_work, suns, views, up, fine_options, &refinement);
-    if (!fine_options.integrated_path_check) {
-        const std::set<std::string> no_material_filter;
-        const std::set<std::string> no_transparent_filter;
-        filter_rough_work_hits(
-            fine_work, suns, views,
-            fine_options.no_hit_check ? no_material_filter :
-                mirror_materials,
-            fine_options.no_hit_check ? no_transparent_filter :
-                transparent_materials,
-            fine_options);
-    }
     std::size_t fine_rays = 0;
-    for (std::size_t batch = 0; batch < fine_work.size(); ++batch)
-        fine_rays += fine_work[batch].candidates.size();
 #ifdef SPECULARCONTRIB_BUILTIN_RCONTRIB
-    const std::vector<std::vector<float> > fine_values =
-        builtin_backend && builtin_backend->backend ?
-        trace_builtin_batches(
-            *builtin_backend->backend, fine_work, views,
-            fine_options.origin_reuse) :
-        trace_builtin_batches(
-            fine_options.octree, fine_work, views, fine_options);
-    for (std::size_t batch = 0; batch < fine_work.size(); ++batch)
-        for (std::size_t ray = 0;
-                ray < fine_work[batch].candidates.size(); ++ray) {
-            const Candidate &candidate = fine_work[batch].candidates[ray];
-            const double luminance = candidate_luminance(
-                fine_work[batch], candidate, ray, fine_values[batch],
-                NULL, true);
-            accumulate_candidate_outputs(
-                candidate, luminance, views, options, contrast, illuminance,
-                suns.size(), &rough_sources);
-        }
+    if (options.origin_reuse && options.integrated_path_check &&
+            builtin_backend && builtin_backend->backend &&
+            has_shared_rough_origin(seed_work, views)) {
+        std::size_t traced = 0;
+        visit_rough_candidates<SharedFineGrid>(
+            fine_work, suns, views, up, fine_options, &refinement,
+            [&](const WorkChunk &chunk, const SharedFineGrid &grid) {
+                fine_rays += grid.weights.size();
+                traced += grid.rays.size();
+                trace_shared_fine_grid(*builtin_backend->backend, chunk, grid,
+                    views, options, contrast, illuminance, suns.size(), rough_sources);
+            });
+        if (!options.quiet)
+            std::fprintf(stderr, "%s: shared fine grid traced %lu rays for %lu view samples\n",
+                         progname, static_cast<unsigned long>(traced),
+                         static_cast<unsigned long>(fine_rays));
+    } else
 #endif
+    {
+        expand_rough_candidates(
+            fine_work, suns, views, up, fine_options, &refinement);
+        if (!fine_options.integrated_path_check) {
+            const std::set<std::string> no_material_filter;
+            const std::set<std::string> no_transparent_filter;
+            filter_rough_work_hits(
+                fine_work, suns, views,
+                fine_options.no_hit_check ? no_material_filter :
+                    mirror_materials,
+                fine_options.no_hit_check ? no_transparent_filter :
+                    transparent_materials,
+                fine_options);
+        }
+        for (std::size_t batch = 0; batch < fine_work.size(); ++batch)
+            fine_rays += fine_work[batch].candidates.size();
+#ifdef SPECULARCONTRIB_BUILTIN_RCONTRIB
+        const std::vector<std::vector<float> > fine_values =
+            builtin_backend && builtin_backend->backend ?
+            trace_builtin_batches(
+                *builtin_backend->backend, fine_work, views,
+                fine_options.origin_reuse) :
+            trace_builtin_batches(
+                fine_options.octree, fine_work, views, fine_options);
+        for (std::size_t batch = 0; batch < fine_work.size(); ++batch)
+            for (std::size_t ray = 0;
+                    ray < fine_work[batch].candidates.size(); ++ray) {
+                const Candidate &candidate = fine_work[batch].candidates[ray];
+                const double luminance = candidate_luminance(
+                    fine_work[batch], candidate, ray, fine_values[batch],
+                    NULL, true);
+                accumulate_candidate_outputs(
+                    candidate, luminance, views, options, contrast, illuminance,
+                    suns.size(), &rough_sources);
+            }
+#endif
+    }
     flush_rough_sources(
         rough_sources, views, options, contrast, suns.size());
     if (!options.quiet)

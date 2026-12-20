@@ -218,6 +218,14 @@ the same solar target. Visibility, illuminance projection and glare
 position indices are evaluated for each view. These optimizations
 preserve the sampling settings and require no configuration changes.
 
+With automatic material detection and adaptive rough cells, views in
+one batch at exactly the same eye position can share a fine grid for
+the same solar record, reflection order and sampling cap. The renderer
+traces a direction on its first use. Each view keeps its own hemisphere
+test, cell selection and solid-angle weights. The log reports both the
+number of traced fine rays and the number of samples across views.
+Use `--no-origin-reuse` to disable ray and grid sharing for diagnostics.
+
 On Linux from 0.3.5, the built-in reflection tracer dispatches up to 64
 independent targeted rays per worker request. Each ray has a separate
 source, reflection mask and RGB result. The worker limit comes from

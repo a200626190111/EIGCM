@@ -36,17 +36,26 @@ class RoughGridTests(unittest.TestCase):
             (cwd / "normals.txt").write_text("1 0 0\n")
             (cwd / "plate.mod").write_text("plate\n")
 
-            def sample(*extra):
+            def sample(*extra, automatic=False, mixed=False):
+                mode = (["--auto-materials", "--auto-material-allowlist", "plate.mod"]
+                        if automatic else ["-N", "normals.txt", "-M", "plate.mod",
+                                           "--roughness", "0.05"])
                 proc = run("specularcontrast", "-h", "-vf", "views.pts",
-                           "-N", "normals.txt", "-S", "suns.rad", "-M", "plate.mod",
-                           "--roughness", "0.05", "--rough-samples", "1024",
+                           "-S", "suns.rad", *mode, "--rough-samples", "1024",
                            "--rough-medium-samples", "64", "--adaptive-rough-cells",
                            "--rough-seed", "0", "-t", "2000", "-n", "1",
                            "--mirror-illuminance-output", "ev.mtx",
                            "--cross-term-output", "cross.bin", *extra, "scene.oct")
                 g = list(map(float, proc.stdout.split()))
                 ev = list(map(float, (cwd / "ev.mtx").read_text().split()))
-                self.assertIn(b"4384 fine rays", proc.stderr)
+                if not mixed:
+                    self.assertIn(b"4384 fine rays", proc.stderr)
+                if automatic and "--no-origin-reuse" not in extra:
+                    self.assertIn(b"shared fine grid traced", proc.stderr)
+                    if not mixed and "3" in extra:
+                        self.assertIn(b"2192 rays for 4384 view samples", proc.stderr)
+                else:
+                    self.assertNotIn(b"shared fine grid traced", proc.stderr)
                 return g, ev, (cwd / "cross.bin").read_bytes()
 
             reference = sample("-b", "3")
@@ -62,3 +71,17 @@ class RoughGridTests(unittest.TestCase):
             self.assertAlmostEqual(ev[1], 12.12538275, places=4)
             self.assertEqual(g[6:], [0., 0., 0.])
             self.assertEqual(ev[6:], [0., 0., 0.])
+
+            # Check the built-in material discovery path with and without
+            # sharing, then interleave a second origin and a grazing view.
+            shared = sample("-b", "3", automatic=True)
+            self.assertEqual(shared, sample("-b", "1", automatic=True))
+            self.assertEqual(shared, sample("-b", "3", "--no-origin-reuse",
+                                            automatic=True))
+            (cwd / "views.pts").write_text(
+                "0 0 1 1 0 0\n0 0.96 1 1 0 0\n0 0 1 0.05 1 0\n"
+                "0 0.96 1 1 1 0\n0 0 1 1 1 0\n")
+            mixed = sample("-b", "3", automatic=True, mixed=True)
+            self.assertNotEqual(mixed[1][0], mixed[1][3])
+            self.assertEqual(mixed, sample("-b", "3", "--no-origin-reuse",
+                                           automatic=True, mixed=True))
