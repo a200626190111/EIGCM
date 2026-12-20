@@ -5,6 +5,9 @@
 #include "otspecial.h"
 #include "otypes.h"
 #include "ray.h"
+#ifdef _WIN32
+#include "random.h"
+#endif
 #include "rterror.h"
 #include "rtotypes.h"
 #include "source.h"
@@ -21,6 +24,10 @@
 #include <vector>
 
 namespace {
+
+// Read diagnostic switches once per process, outside the ray and sample loops.
+const bool debug_spawns = std::getenv("DIRECTLOBE_DEBUG_SPAWNS") != nullptr;
+const bool debug_paths = std::getenv("DIRECTLOBE_DEBUG_PATHS") != nullptr;
 
 const unsigned int kDirectLobeEvent = 6u;
 const unsigned int kExcludedMirror = 1u << 31;
@@ -74,7 +81,7 @@ int classify_direct_lobe_spawn(RAY *ray, const RAY *parent)
     if (!material)
         return 1;
     const int rtype = ray->rtype;
-    if (std::getenv("DIRECTLOBE_DEBUG_SPAWNS"))
+    if (debug_spawns)
         std::fprintf(stderr,
             "directlobe spawn: rtype=%o primitive=%s modifier=%s "
             "material=%s\n",
@@ -166,7 +173,7 @@ int accept_solar_terminal(const RAY *ray, void *data)
 {
     const DirectLobeFilterContext *context =
         static_cast<const DirectLobeFilterContext *>(data);
-    if (ray && std::getenv("DIRECTLOBE_DEBUG_PATHS"))
+    if (ray && debug_paths)
         std::fprintf(stderr,
             "directlobe path: rlvl=%d rtype=%o crtype=%o events=%u "
             "signature=0x%llx redirect=%u mirror=%u bsdf=%u "
@@ -274,6 +281,9 @@ public:
         manager_.SetFlag(RCcontrib, true);
         manager_.SetTargetOnlyOutput(true);
         manager_.SetRayFilter(&accept_solar_terminal, &filter_context_);
+#ifdef _WIN32
+        worker_count_ = 1;
+#endif
         manager_.cdsF = &anonymous_data_share;
         manager_.outOp = RCOforce;
     }
@@ -355,7 +365,7 @@ public:
         if (manager_.SetThreadCount(worker_count_) != worker_count_)
             throw std::runtime_error("cannot start requested Radiance workers");
 
-        std::vector<FVECT> bundle(2*static_cast<std::size_t>(sample_count));
+        std::unique_ptr<FVECT[]> bundle(new FVECT[2*static_cast<std::size_t>(sample_count)]);
         for (std::size_t i = 0; i < rays.size(); ++i) {
             if (rays[i].target_modifier >= target_sources.size())
                 throw std::runtime_error("invalid targeted solar modifier");
@@ -367,7 +377,7 @@ public:
                         static_cast<float>(rays[i].direction[component]);
                 }
             if (manager_.ComputeRecordTarget(
-                    bundle.data(), target_sources[rays[i].target_modifier],
+                    bundle.get(), target_sources[rays[i].target_modifier],
                     0u) != sample_count)
                 throw std::runtime_error("built-in Radiance trace failed");
         }
@@ -418,6 +428,10 @@ public:
         if (!manager_.SetSourceVisibilityOutput(true))
             throw std::runtime_error(
                 "cannot select direct-source visibility output");
+#ifdef _WIN32
+        const auto previous_state = randstate();
+        const auto previous_index = samplendx;
+#endif
         rand_samp = 0;
         /* Split only enough records to keep all workers occupied.  With many
          * sensors, the sensors themselves provide the parallel work; making
@@ -446,9 +460,15 @@ public:
         if (manager_.SetThreadCount(worker_count_) != worker_count_)
             throw std::runtime_error("cannot start requested Radiance workers");
 
-        std::vector<FVECT> bundle(2*static_cast<std::size_t>(
-            *std::max_element(chunk_samples.begin(), chunk_samples.end())));
+        std::unique_ptr<FVECT[]> bundle(new FVECT[2*static_cast<std::size_t>(
+            *std::max_element(chunk_samples.begin(), chunk_samples.end()))]);
         for (std::size_t sensor = 0; sensor < sensors.size(); ++sensor) {
+#ifdef _WIN32
+            // Stable per-view streams regardless of the partition or launch time.
+            const unsigned long row = static_cast<unsigned long>(sensors[sensor].view_index);
+            srandom(row + 1UL);
+            samplendx = row * static_cast<unsigned long>(samples);
+#endif
             for (int chunk = 0; chunk < chunks; ++chunk) {
                 const int count = chunk_samples[chunk];
                 for (int sample = 0; sample < count; ++sample)
@@ -459,7 +479,7 @@ public:
                             sensors[sensor].direction[component]);
                     }
                 manager_.accum = static_cast<unsigned int>(count);
-                if (manager_.ComputeRecord(bundle.data()) != count)
+                if (manager_.ComputeRecord(bundle.get()) != count)
                     throw std::runtime_error(
                         "built-in Radiance direct-sun trace failed");
             }
@@ -527,6 +547,12 @@ public:
         manager_.SetFlag(RTimmIrrad, false);
         direct_specular_only = 1;
         rand_samp = 1;
+#ifdef _WIN32
+        // Later transmission-lobe tracing must not depend on which rows the
+        // parent happened to process.
+        setrandstate(previous_state);
+        samplendx = previous_index;
+#endif
         if (!manager_.SetTargetOnlyOutput(true) ||
                 !manager_.SetRayFilter(
                     &accept_solar_terminal, &filter_context_))
@@ -575,9 +601,24 @@ DirectLobeBackend::~DirectLobeBackend()
 {
 }
 
-void DirectLobeBackend::load_scene(const std::string &octree)
+void DirectLobeBackend::load_scene(const std::string &octree, bool batch_sun)
 {
+#ifdef _WIN32
+    // marksources() constructs a tangent frame for each solar disk at load
+    // time. All batch workers need the same frame, independent of wall time.
+    const int saved_sampling = rand_samp;
+    if (batch_sun)
+        rand_samp = 0;
+#else
+    (void)batch_sun;
+#endif
     impl_->load_scene(octree);
+#ifdef _WIN32
+    if (batch_sun && saved_sampling) {
+        rand_samp = saved_sampling;
+        initurand(0);  // keep the requested Monte Carlo jitter within the frame
+    }
+#endif
 }
 
 void DirectLobeBackend::set_window_mirrors(

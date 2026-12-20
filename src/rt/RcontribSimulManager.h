@@ -185,7 +185,11 @@ protected:
 	RcontribOutput *	outList;	// ordered list of output channels
 	LUTAB			modLUT;		// modifier lookup table
 	SUBPROC *		kid;		// array of child processes
-	int32 *			kidRow;		// row assigned to each child
+	struct AssignedRows {
+		uint32 first;
+		uint32 count;               // zero when the child is idle
+	};
+	AssignedRows *		kidRow;
 	int			nkids;		// child process count (-1 in child)
 	bool			targetOnlyOutput; // one NCSAMP value per targeted ray
 	bool			sourceComponentOutput; // total plus zero-redirect source bins
@@ -360,6 +364,16 @@ public:
 	int			ComputeRecordTarget(const FVECT orig_direc[],
 						int targetSource,
 						unsigned int pathOrders = 0);
+#ifndef _WIN32
+				/// Independent targeted rows, never averaged together.
+	struct TargetRay {
+		FVECT originDirection[2];
+		int32 source;
+		uint32 orders;
+	};
+	enum { MaxTargetRows = 64 };
+	bool			ComputeTargetRows(const TargetRay *rays, uint32 count);
+#endif
 				/// Finish pending rays if multi-processing
 	bool			FlushQueue() {
 					if (nkids <= 0) return true;

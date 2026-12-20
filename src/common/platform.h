@@ -17,6 +17,9 @@
   #define fseeko _fseeki64
   #undef fdopen
   #define fdopen _fdopen
+  /* MinGW declares the POSIX spellings. Macros here would also rename
+   * std::istream::read and std::ostream::write inside libc++. */
+#if !defined(__cplusplus) || !defined(__MINGW32__)
   #undef read
   #define read _read
   #undef open
@@ -25,6 +28,7 @@
   #define close _close
   #undef write
   #define write _write
+#endif
   #undef ftruncate
   #define ftruncate _chsize_s
   #undef unlink

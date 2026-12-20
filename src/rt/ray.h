@@ -280,6 +280,14 @@ extern void	drawsources(COLORV *pic[], RGBPRIMP primp, float *zbf[],
 			int x0, int xsiz, int y0, int ysiz);
 					/* defined in rt/initotypes.c */
 extern void	initotypes(void);
+extern int	rco_bsdf_instrument;
+extern int	rco_trans_gauss_instrument;
+#ifndef RCO_BSDF_INSTRUMENT
+#define RCO_BSDF_INSTRUMENT rco_bsdf_instrument
+#endif
+#ifndef RCO_TRANS_GAUSS_INSTRUMENT
+#define RCO_TRANS_GAUSS_INSTRUMENT rco_trans_gauss_instrument
+#endif
 					/* module main procedures */
 extern void	rtrace(char *fname, int nproc);
 extern const char	*formstr(int  f);

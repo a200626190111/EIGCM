@@ -97,6 +97,26 @@ open_black_materials = {root}/black.rad
         )
         return temp, config
 
+    def test_worker_budgets_for_windows_pairs(self):
+        temp, config = self.make_case()
+        self.addCleanup(temp.cleanup)
+        for count, enabled in [(1, True), (5, True), (8, True), (8, False)]:
+            settings = es.Settings(str(config), ["scene.nproc=" + str(count),
+                                   "runtime.parallel_pairs=" + str(enabled)])
+            steps = {s.step_id: s for s in es.build_plan(settings).steps}
+            paired = es.os.name == "nt" and enabled and count > 1
+            for name, numbers in [("open_daylight_main", [count - 1, 1]),
+                                  ("view_main", [count // 2] * 2)]:
+                step = steps[name]
+                workers = [int(x) for x in es.re.findall(r" -n (\d+)", step.command)]
+                self.assertEqual(workers, numbers if paired else [count, count])
+                self.assertEqual(step.pipeline_groups, (2,) if paired else ())
+            for step in steps.values():
+                if step.pipeline_groups:
+                    self.assertEqual(len(step.command.replace("\\\n", " ").splitlines()),
+                                     sum(step.pipeline_groups))
+                    self.assertTrue(paired)
+
     def test_tensor_tree_selects_all_specialized_branches(self):
         temp, config = self.make_case(tensor=True)
         self.addCleanup(temp.cleanup)
@@ -248,6 +268,161 @@ open_black_materials = {root}/black.rad
         evaluation = next(step for step in plan.steps if step.step_id == "dcglare2")
         self.assertNotIn("+ -s -1", background.command.splitlines()[-1])
         self.assertNotIn("-wVDirect", evaluation.command)
+
+    def window_settings(self, polygons, *options):
+        temp, config = self.make_case()
+        self.addCleanup(temp.cleanup)
+        (config.parent / "scene.rad").write_text(
+            "".join(f"{name}\n0\n0\n12 {coords}\n" for name, coords in polygons),
+            encoding="utf-8",
+        )
+        return es.Settings(str(config), ["auto_window_groups.interior_point=0 5 1", *options])
+
+    def automatic_members(self, settings):
+        groups = es.discover_window_groups(settings, es.inspect_scene(settings))
+        self.assertEqual(len({g.receiver for g in groups}), len(groups))
+        return sorted(g.surface_names for g in groups)
+
+    def test_coplanar_windows_can_be_far_apart_but_offsets_cannot_chain(self):
+        polygons = [
+            ("diffuser polygon a", "0 0 0 1 0 0 1 0 1 0 0 1"),
+            ("diffuser polygon b", "20 0 0 21 0 0 21 0 1 20 0 1"),
+            ("diffuser polygon c", "2 .01 0 3 .01 0 3 .01 1 2 .01 1"),
+            ("diffuser polygon d", "4 -.005 0 5 -.005 0 5 -.005 1 4 -.005 1"),
+        ]
+        settings = self.window_settings(polygons)
+        self.assertEqual(self.automatic_members(settings), [["a", "b", "c"], ["d"]])
+        strict = self.window_settings(polygons, "auto_window_groups.plane_tolerance=0")
+        self.assertEqual(self.automatic_members(strict), [["a", "b"], ["c"], ["d"]])
+        # The fixture's explicit group still takes priority in auto mode.
+        groups = es.read_window_groups(settings, es.inspect_scene(settings))
+        self.assertEqual([g.name for g in groups], ["main"])
+
+    def test_tilt_and_plane_distance_are_independent_limits(self):
+        # Stacked panes with aligned centres. The upper pane tilts around z.
+        base = ("diffuser polygon a", "0 0 0 .5 0 0 .5 0 1 0 0 1")
+        tilted = ("diffuser polygon b", "0 -.006 2 .5 .006 2 .5 .006 3 0 -.006 3")
+        panes = [base, tilted]
+        self.assertEqual(self.automatic_members(self.window_settings(panes)), [["a"], ["b"]])
+        relaxed = self.window_settings(panes, "auto_window_groups.orientation_tolerance_deg=2")
+        self.assertEqual(self.automatic_members(relaxed), [["a", "b"]])
+        # At < 1 degree the wide pane still extends beyond the 1 cm plane limit.
+        wide = "-1 -.015 2 1.5 .015 2 1.5 .015 3 -1 -.015 3"
+        for name in ("b", "0"):  # Test both orders relative to 'a'.
+            pair = [base, ("diffuser polygon " + name, wide)]
+            self.assertEqual(len(self.automatic_members(self.window_settings(pair))), 2)
+
+    def test_folded_chain_can_be_bridged_by_last_pane(self):
+        # The middle pane z connects the two end panes after both were read.
+        panes = [
+            ("diffuser polygon a", "0 0 0 4 0 0 4 0 2 0 0 2"),
+            ("diffuser polygon b", "8 .024 0 12 .072 0 12 .072 2 8 .024 2"),
+            ("diffuser polygon z", "4 0 0 8 .024 0 8 .024 2 4 0 2"),
+        ]
+        self.assertEqual(self.automatic_members(self.window_settings(panes)), [["a", "b", "z"]])
+        # The isolated window shares a plane with a alone.
+        panes.append(("diffuser polygon c", "30 0 0 32 0 0 32 0 2 30 0 2"))
+        self.assertEqual(
+            self.automatic_members(self.window_settings(panes)), [["a", "b", "z"], ["c"]]
+        )
+
+    def test_folded_chain_limits_total_turn_even_when_bridging(self):
+        panes = [
+            ("diffuser polygon a", "0 0 0 4 0 0 4 0 2 0 0 2"),
+            ("diffuser polygon b", "8 .04 0 12 .12 0 12 .12 2 8 .04 2"),
+            ("diffuser polygon z", "4 0 0 8 .04 0 8 .04 2 4 0 2"),
+        ]
+        groups = self.automatic_members(self.window_settings(panes))
+        self.assertEqual(len(groups), 2)
+        self.assertFalse(any("a" in group and "b" in group for group in groups))
+        relaxed = self.window_settings(panes, "auto_window_groups.orientation_tolerance_deg=2")
+        self.assertEqual(self.automatic_members(relaxed), [["a", "b", "z"]])
+
+    def test_only_shared_segments_allow_non_coplanar_windows(self):
+        base = ("diffuser polygon a", "0 0 0 4 0 0 4 0 2 0 0 2")
+        for label, coords, count in (
+            ("partial", "4 0 1 8 .04 1 8 .04 3 4 0 3", 1),
+            ("corner", "4 0 2 8 .04 2 8 .04 4 4 0 4", 2),
+            ("gap", "4 .001 0 8 .041 0 8 .041 2 4 .001 2", 2),
+            ("crossing", "2 -.02 1 6 .02 1 6 .02 3 2 -.02 3", 2),
+            ("sharp", "4 0 0 8 .08 0 8 .08 2 4 0 2", 2),
+        ):
+            with self.subTest(label=label):
+                settings = self.window_settings([base, ("diffuser polygon b", coords)])
+                self.assertEqual(len(self.automatic_members(settings)), count)
+        other = ("prism polygon b", "4 0 0 8 .04 0 8 .04 2 4 0 2")
+        self.assertEqual(len(self.automatic_members(self.window_settings([base, other]))), 2)
+
+    def test_coplanar_materials_and_bsdf_sides_are_separate(self):
+        settings = self.window_settings([
+            ("diffuser polygon a", "0 0 0 1 0 0 1 0 1 0 0 1"),
+            ("prism polygon b", "2 0 0 3 0 0 3 0 1 2 0 1"),
+            ("prism polygon c", "4 0 1 5 0 1 5 0 0 4 0 0"),
+            ("prism polygon d", "6 0 0 7 0 0 7 0 1 6 0 1"),
+        ])
+        self.assertEqual(self.automatic_members(settings), [["a"], ["b", "d"], ["c"]])
+
+    def test_invalid_group_tolerances(self):
+        for option in (
+            "plane_tolerance=-1",
+            "plane_tolerance=nan",
+            "plane_tolerance=inf",
+            "orientation_tolerance_deg=nan",
+        ):
+            with self.subTest(option=option):
+                settings = self.window_settings([], "auto_window_groups." + option)
+                with self.assertRaisesRegex(es.SchedulerError, option.split("=")[0]):
+                    self.automatic_members(settings)
+
+    def test_select_apertures_and_keep_unclaimed_same_material(self):
+        settings = self.window_settings([
+            ("diffuser polygon first", "0 0 0 1 0 0 1 0 1 0 0 1"),
+            ("diffuser polygon second", "2 0 0 3 0 0 3 0 1 2 0 1"),
+            ("diffuser polygon third", "4 0 0 5 0 0 5 0 1 4 0 1"),
+            ("diffuser polygon blade", "0 1 0 1 1 0 1 1 1 0 1 1"),
+        ], "windowgroup:south.surfaces=first,second", "auto_window_groups.surface_exclude=blade")
+        settings.parser.remove_section("windowgroup:main")
+        groups = es.read_window_groups(settings, es.inspect_scene(settings))
+        self.assertEqual([(g.name, g.auto_detected, g.surface_names) for g in groups], [
+            ("south", False, ["first", "second"]), ("south_2", True, ["third"])
+        ])
+        self.assertEqual(groups[0].mode, "geometry")
+        self.assertEqual(groups[0].receiver_content.count(" polygon "), 2)
+        settings.parser.set("auto_window_groups", "enabled", "false")
+        self.assertEqual(len(es.read_window_groups(settings, es.inspect_scene(settings))), 1)
+
+    def test_selected_bsdf_uses_material_and_open_scene_in_run_and_script(self):
+        temp, config = self.make_case()
+        self.addCleanup(temp.cleanup)
+        settings = es.Settings(str(config), [
+            "windowgroup:prism.surfaces=window", "auto_window_groups.open_scene=./open.rad"
+        ])
+        settings.parser.remove_section("windowgroup:main")
+        plan = es.build_plan(settings)
+        prism = next(g for g in plan.groups if g.name == "prism")
+        self.assertEqual(prism.mode, "bsdf")
+        self.assertEqual(Path(prism.xml), config.parent / "device.xml")
+        self.assertEqual([Path(p) for p in prism.open_scene], [config.parent / "open.rad"])
+        self.assertEqual(len(plan.groups), 2)
+        self.assertIn(prism.receiver_content, es.render_shell_script(plan))
+        es.write_generated_assets(plan)
+        self.assertEqual(Path(prism.receiver).read_text(), prism.receiver_content)
+
+    def test_bad_surface_selections_fail_before_running(self):
+        temp, config = self.make_case()
+        self.addCleanup(temp.cleanup)
+        for option, reason in [
+            ("windowgroup:main.surfaces=window", "either surfaces or receiver"),
+            ("windowgroup:x.surfaces=missing", "unknown window polygon"),
+            ("windowgroup:x.surfaces=window window", "already selected"),
+            ("windowgroup:x.surfaces=window diffusing_window", "incompatible window optics"),
+        ]:
+            with self.subTest(option=option), self.assertRaisesRegex(es.SchedulerError, reason):
+                es.build_plan(es.Settings(str(config), [option]))
+        with self.assertRaisesRegex(es.SchedulerError, "already selected"):
+            es.build_plan(es.Settings(str(config), [
+                "windowgroup:x.surfaces=window", "windowgroup:y.surfaces=window"
+            ]))
 
     def test_automatic_window_grouping_and_modes(self):
         temp, config = self.make_case(tensor=True)

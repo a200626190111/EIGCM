@@ -27,6 +27,9 @@ struct SpecularContribRay {
     std::array<double, 3> direction;
     std::size_t target_modifier;
     unsigned int reflection_orders;
+#ifdef _WIN32
+    unsigned int sample_index;
+#endif
 };
 
 class SpecularRcontribBackend {
@@ -38,6 +41,9 @@ public:
         const std::vector<std::string> &reflection_modifiers =
             std::vector<std::string>());
     ~SpecularRcontribBackend();
+#ifdef _WIN32
+    std::size_t peak_workers() const;
+#endif
 
     void load_scene(const std::string &octree);
     std::vector<SpecularMaterialInfo> inspect_specular_materials() const;

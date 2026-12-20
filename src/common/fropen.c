@@ -10,6 +10,7 @@ static const char	RCSid[] = "$Id: fropen.c,v 2.17 2025/06/07 05:09:45 greg Exp $
 #include "copyright.h"
 
 #include <stdio.h>
+#include <ctype.h>
 
 #include "paths.h"
 

@@ -11,12 +11,21 @@ static const char RCSid[] = "$Id$";
  */
 
 #include "direct_lobe_backend.h"
+#ifdef _WIN32
+#include "direct_sun_windows.h"
+#endif
 #include "direct_lobe_proposals.h"
 #include "glarecross.h"
 #include "paths.h"
 #include "platform.h"
 #include "rtio.h"
 #include "standard.h"
+
+// platform.h maps POSIX file functions to CRT names, including C++ methods.
+#ifdef _WIN32
+#undef open
+#undef close
+#endif
 
 #include <algorithm>
 #include <array>
@@ -39,6 +48,9 @@ static const char RCSid[] = "$Id$";
 #include <vector>
 
 namespace {
+
+// Read diagnostic switches once per process, outside the ray and sample loops.
+const bool debug_values = std::getenv("DIRECTLOBE_DEBUG_VALUES") != nullptr;
 
 const double kLuminousEfficacy = 179.0;
 const double kBrightness[3] = {0.265074, 0.670115, 0.064811};
@@ -150,6 +162,10 @@ struct Options {
     bool include_lobes = true;
     SunMode sun_mode = SUN_BATCH;
     int nproc = 1;
+#ifdef _WIN32
+    int sun_worker = 0;
+    uintptr_t shared_result = 0;
+#endif
     int resolution = 4;
     int adaptive_levels = 6;
     int adaptive_guard = 1;
@@ -670,7 +686,7 @@ void trace_proposals(DirectLobeBackend &backend,
         const double luminance = rgb_luminance(values.data()+3*i);
         trees[pending[i].time].proposal_luminance[
             pending[i].proposal] = luminance;
-        if (std::getenv("DIRECTLOBE_DEBUG_VALUES")) {
+        if (debug_values) {
             const DirectLobeProposal &proposal =
                 trees[pending[i].time].proposals[pending[i].proposal];
             std::fprintf(stderr,
@@ -764,7 +780,7 @@ void trace_proposals_batch(DirectLobeBackend &backend,
         const double luminance = rgb_luminance(values.data()+3*i);
         state.trees[pending[i].time].proposal_luminance[
             pending[i].proposal] = luminance;
-        if (std::getenv("DIRECTLOBE_DEBUG_VALUES")) {
+        if (debug_values) {
             const DirectLobeProposal &proposal =
                 state.trees[pending[i].time].proposals[pending[i].proposal];
             std::fprintf(stderr,
@@ -1118,6 +1134,9 @@ std::vector<double> evaluate_direct_sun_batch(
 {
     std::vector<DirectLobeSensor> sensors(views.size());
     for (std::size_t view = 0; view < views.size(); ++view) {
+#ifdef _WIN32
+        sensors[view].view_index = view;
+#endif
         sensors[view].origin = views[view].origin;
         sensors[view].direction = views[view].direction;
     }
@@ -1128,10 +1147,19 @@ std::vector<double> evaluate_direct_sun_batch(
             static_cast<unsigned long>(sensors.size()), options.sun_samples);
     std::vector<float> total_irradiance;
     std::vector<float> visible_fraction;
+#ifdef _WIN32
+    std::vector<float> irradiance = trace_windows_sun(
+        backend, modifiers, sensors, options.sun_samples, options.nproc,
+        options.quiet, options.sun_worker, options.shared_result,
+        total_irradiance_output ? &total_irradiance : nullptr, visible_fraction);
+    if (options.sun_worker)
+        return {};
+#else
     std::vector<float> irradiance = backend.trace_sun_irradiance(
         modifiers, sensors, options.sun_samples,
         total_irradiance_output ? &total_irradiance : NULL,
         &visible_fraction);
+#endif
     const std::size_t expected = 3*views.size()*suns.size();
     if (irradiance.size() != expected ||
             visible_fraction.size() != views.size()*suns.size() ||
@@ -2574,7 +2602,22 @@ Options parse_options(int argc, char **argv)
             for (int component = 0; component < 3; ++component)
                 if (!parse_double(argv[++index], options.up[component]))
                     throw std::runtime_error("invalid -vu vector");
-        } else if (argument == "-n")
+        }
+#ifdef _WIN32
+        else if (argument == "--_sun-worker") {
+            options.sun_worker = parse_int(
+                require_value(index, argc, argv, argument), "batch worker");
+            const std::string id = require_value(index, argc, argv, argument);
+            char *end = nullptr;
+            errno = 0;
+            options.shared_result = std::strtoull(id.c_str(), &end, 10);
+            if (options.sun_worker < 1 || !options.shared_result ||
+                    *end || errno || index != argc-1)
+                throw std::runtime_error("invalid direct-sun worker arguments");
+            options.quiet = true;
+        }
+#endif
+        else if (argument == "-n")
             options.nproc = parse_int(
                 require_value(index, argc, argv, argument), "worker count");
         else if (argument == "--cross-term-output")
@@ -2909,11 +2952,6 @@ int main(int argc, char **argv)
         const std::vector<unsigned char> lobe_view_mask =
             load_lobe_view_mask(options.lobe_view_mask_path, views.size());
         const std::vector<Sun> suns = load_suns(options.suns_path);
-        GlareCrossWriter cross;
-        if (!options.cross_term_path.empty()) {
-            cross.open(options.cross_term_path, views.size(), suns.size());
-            options.cross_output = &cross;
-        }
         std::vector<std::string> modifiers;
         modifiers.reserve(suns.size());
         std::size_t active = 0;
@@ -2931,7 +2969,22 @@ int main(int argc, char **argv)
 
         DirectLobeBackend backend(options.nproc, options.accumulation,
                                   options.render_options);
-        backend.load_scene(options.octree);
+        backend.load_scene(options.octree, options.include_sun &&
+            options.sun_mode == SUN_BATCH &&
+            !options.probe_stream && !options.probe_multiview);
+#ifdef _WIN32
+        if (options.sun_worker) {
+            std::vector<float> total;
+            evaluate_direct_sun_batch(backend, modifiers, suns, views, options,
+                nullptr, options.sun_total_irradiance_output_path.empty() ? nullptr : &total);
+            return 0;
+        }
+#endif
+        GlareCrossWriter cross;
+        if (!options.cross_term_path.empty()) {
+            cross.open(options.cross_term_path, views.size(), suns.size());
+            options.cross_output = &cross;
+        }
         if (options.probe_stream || options.probe_multiview) {
             if (!options.output_path.empty() || (options.probe_stream &&
                     (views.size() != 1 || options.probe_multiview)))

@@ -10,6 +10,7 @@ static const char RCSid[] = "$Id$";
 #include <ctype.h>
 #include <errno.h>
 #include <stdint.h>
+#include <limits.h>
 #include <stdlib.h>
 #include "rtio.h"
 #include "rtmath.h"
@@ -323,11 +324,109 @@ overrun:
 
 #if defined(_WIN32) || defined(_WIN64)
 
+/* Spawn the native tools directly. The sampler must wait for the writer to
+ * finish before returning or removing the receiver octree. */
+static HANDLE	rc_process;
+static char	shared_oct[MAX_PATH];
+
+static HANDLE
+start_tool(char *cmd, HANDLE in, HANDLE out)
+{
+	STARTUPINFOA si = {0};
+	PROCESS_INFORMATION pi;
+	si.cb = sizeof(si);
+	si.dwFlags = STARTF_USESTDHANDLES;
+	si.hStdInput = in;
+	si.hStdOutput = out;
+	si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+	if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW,
+			NULL, NULL, &si, &pi)) {
+		fprintf(stderr, "%s: cannot run child (Windows error %lu)\n",
+				progname, GetLastError());
+		return NULL;
+	}
+	CloseHandle(pi.hThread);
+	return pi.hProcess;
+}
+
+static int
+wait_tool(HANDLE child)
+{
+	DWORD status = 1;
+	if (child == NULL)
+		return 1;
+	if (WaitForSingleObject(child, INFINITE) == WAIT_OBJECT_0)
+		GetExitCodeProcess(child, &status);
+	CloseHandle(child);
+	return status != 0;
+}
+
+static void
+remove_receiver_octree(void)
+{
+	if (shared_oct[0])
+		DeleteFileA(shared_oct);
+}
+
+/* Windows workers are fresh processes. Passing !oconv to every worker
+ * rebuilds the same frozen scene N+1 times. Use the same frozen file
+ * mechanism for one worker to avoid nested shell quoting and keep the
+ * sampling sequence independent of the spelling of the input paths. */
+static char *
+receiver_octree(int ac, char **av)
+{
+	SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+	char dir[MAX_PATH], cmd[4096];
+	char *args[] = {"oconv", "-f", NULL, NULL, NULL, NULL, NULL};
+	HANDLE out, child;
+	DWORD n;
+	int i = 2;
+
+	if (ac != 3 || strcmp(av[1], "-i") ||
+			av[0][0] == '!' || av[2][0] == '!')
+		return oconv_command(ac, av);
+	n = GetTempPathA(sizeof(dir), dir);
+	if (!n || n >= sizeof(dir) ||
+			!GetTempFileNameA(dir, "rfx", 0, shared_oct))
+		return oconv_command(ac, av);
+	atexit(remove_receiver_octree);
+	out = CreateFileA(shared_oct, GENERIC_WRITE, 0, &sa, OPEN_EXISTING,
+			FILE_ATTRIBUTE_TEMPORARY, NULL);
+	if (out == INVALID_HANDLE_VALUE) {
+		remove_receiver_octree();
+		shared_oct[0] = 0;
+		return oconv_command(ac, av);
+	}
+	if (verbose & NOWARN)
+		args[i++] = "-w";
+	args[i++] = "-i";
+	args[i++] = av[2];
+	args[i++] = av[0];
+	if (!convert_commandline(cmd, sizeof(cmd), args)) {
+		CloseHandle(out);
+		fprintf(stderr, "%s: receiver command too long\n", progname);
+		exit(1);
+	}
+	if (verbose & VERBO)
+		fprintf(stderr, "%s: shared octree: %s\n", progname, cmd);
+	child = start_tool(cmd, GetStdHandle(STD_INPUT_HANDLE), out);
+	CloseHandle(out);
+	if (wait_tool(child)) {
+		fprintf(stderr, "%s: receiver octree generation failed\n", progname);
+		exit(1);
+	}
+	return shared_oct;
+}
+
 /* Open a pipe to/from a command given as an argument list */
 FILE *
 popen_arglist(char *av[], char *mode)
 {
 	char	cmd[10240];
+	SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+	HANDLE rd, wr;
+	FILE *fp;
+	int fd;
 
 	if (!convert_commandline(cmd, sizeof(cmd), av)) {
 		fputs(progname, stderr);
@@ -337,10 +436,40 @@ popen_arglist(char *av[], char *mode)
 	if (verbose & VERBO)
 		fprintf(stderr, "%s: opening pipe %s: %s\n",
 				progname, (*mode=='w') ? "to" : "from", cmd);
-	return(popen(cmd, mode));
+	if (!shared_oct[0] || *mode != 'w')
+		return popen(cmd, mode);
+	if (!CreatePipe(&rd, &wr, &sa, 1u<<20))
+		return NULL;
+	if (!SetHandleInformation(wr, HANDLE_FLAG_INHERIT, 0)) {
+		CloseHandle(rd);
+		CloseHandle(wr);
+		return NULL;
+	}
+	fd = _open_osfhandle((intptr_t)wr, _O_WRONLY | _O_BINARY);
+	if (fd < 0 || (fp = _fdopen(fd, "wb")) == NULL) {
+		CloseHandle(rd);
+		if (fd >= 0) _close(fd);
+		else CloseHandle(wr);
+		return NULL;
+	}
+	rc_process = start_tool(cmd, rd, GetStdHandle(STD_OUTPUT_HANDLE));
+	CloseHandle(rd);
+	if (!rc_process) {
+		fclose(fp);
+		return NULL;
+	}
+	return fp;
 }
 
-#define	pclose_al	pclose
+static int
+pclose_al(FILE *fp)
+{
+	int failed;
+	if (!rc_process)
+		return pclose(fp) ? -1 : 0;
+	failed = fclose(fp) != 0;
+	return wait_tool(rc_process) || failed ? -1 : 0;
+}
 
 /* Execute system command (Windows version) */
 int
@@ -355,10 +484,15 @@ my_exec(char *av[])
 	}
 	if (verbose & VERBO)
 		fprintf(stderr, "%s: running: %s\n", progname, cmd);
+	if (shared_oct[0])
+		return wait_tool(start_tool(cmd, GetStdHandle(STD_INPUT_HANDLE),
+				GetStdHandle(STD_OUTPUT_HANDLE)));
 	return(system(cmd));
 }
 
 #else	/* UNIX */
+
+#define receiver_octree oconv_command
 
 static SUBPROC	rt_proc = SP_INACTIVE;	/* we only support one of these */
 
@@ -1398,6 +1532,11 @@ main(int argc, char *argv[])
 	char	*xrs=NULL, *yrs=NULL, *ldopt=NULL;
 	char	*iropt = NULL;
 	char	*sendfn;
+#if defined(_WIN32) || defined(_WIN64)
+	char	*extra_senders[63];
+	int	nextra = 0, batch = 0;
+	unsigned long long initial_rng;
+#endif
 	char	sampcntbuf[32], nsbinbuf[32], binjitbuf[32];
 	FILE	*rcfp;
 	int	nsbins, nactive = 0;
@@ -1420,6 +1559,14 @@ main(int argc, char *argv[])
 			break;
 		na = 1;	
 		if (argv[a][1] == '-') {
+#if defined(_WIN32) || defined(_WIN64)
+			if (!strcmp(argv[a], "--also-sender")) {
+				if (++a >= argc-2 || nextra >= 63)
+					goto userr;
+				extra_senders[nextra++] = argv[a];
+				continue;
+			}
+#endif
 			if (!strcmp(argv[a], "--sender-bin-mask")) {
 				if (++a >= argc-2)
 					goto userr;
@@ -1593,6 +1740,12 @@ main(int argc, char *argv[])
 	if (a > argc-2)
 		goto userr;		/* check at end of options */
 	sendfn = argv[a++];		/* assign sender & receiver inputs */
+#if defined(_WIN32) || defined(_WIN64)
+	if (nextra && (sendfn[0] == '-' || sender_bin_mask || sender_adaptive_accumulate)) {
+		fprintf(stderr, "%s: --also-sender requires fixed, unmasked sender sampling\n", progname);
+		return(1);
+	}
+#endif
 	if (sendfn[0] == '-') {		/* user wants pass-through mode? */
 		if (sendfn[1]) goto userr;
 		sendfn = NULL;
@@ -1653,7 +1806,7 @@ main(int argc, char *argv[])
 	finish_receiver();
 	if (sendfn == NULL) {		/* pass-through mode? */
 		CHECKARGC(1);		/* add octree */
-		rcarg[nrcargs++] = oconv_command(argc-a, argv+a);
+		rcarg[nrcargs++] = receiver_octree(argc-a, argv+a);
 		rcarg[nrcargs] = NULL;
 		return(my_exec(rcarg));	/* rcontrib does everything */
 	}
@@ -1671,9 +1824,16 @@ main(int argc, char *argv[])
 	}
 	CHECKARGC(3);			/* add row count and octree */
 	rcarg[nrcargs++] = "-y";
+#if defined(_WIN32) || defined(_WIN64)
+	if (nsbins > INT_MAX / (1 + nextra))
+		return(1);
+	sprintf(nsbinbuf, "%d", nsbins * (1 + nextra));
+	initial_rng = randstate();
+#else
 	sprintf(nsbinbuf, "%d", nsbins);
+#endif
 	rcarg[nrcargs++] = nsbinbuf;
-	rcarg[nrcargs++] = oconv_command(argc-a, argv+a);
+	rcarg[nrcargs++] = receiver_octree(argc-a, argv+a);
 	rcarg[nrcargs] = NULL;
 					/* open pipe to rcontrib process */
 	if ((rcfp = popen_arglist(rcarg, "w")) == NULL)
@@ -1700,16 +1860,49 @@ main(int argc, char *argv[])
 					(unsigned long long)sender_sample_start,
 					(unsigned long long)(sender_sample_start + sampcnt - 1));
 	}
+#if defined(_WIN32) || defined(_WIN64)
+	/* Only the ray origins and directions change across senders. The
+	 * receiver, octree, options and rcontrib workers stay fixed. */
+	if (nextra && (verbose & VERBO))
+		fprintf(stderr, "%s: %d senders, %d rows each, one rcontrib session\n",
+			progname, nextra+1, nsbins);
+next_sender:
+#endif
 	if (sender_sample_seed_set)
 		srandom(sender_sample_seed);
 	for (i = 0; i < nsbins; i++)	/* send rcontrib ray samples */
 		if (active_bins != NULL && !active_bins[i] ?
 				!sample_inactive_bin(rcfp) :
-				!(*curparams.sample_basis)(&curparams, i, rcfp))
+				!(*curparams.sample_basis)(&curparams, i, rcfp)) {
+			pclose_al(rcfp);
+			free(active_bins);
 			return(1);
+		}
+#if defined(_WIN32) || defined(_WIN64)
+	if (batch < nextra) {
+		const char *next = extra_senders[batch++];
+		clear_params(&curparams, 0);
+		curmod[0] = newparams[0] = '\0';
+		/* SDmultiSamp also draws from the C runtime's separate rand()
+		 * stream. Restore its standard start-of-process sequence. */
+		srand(1);
+		setrandstate(initial_rng);
+		if (load_scene(next, add_send_object) < 0 ||
+				prepare_sampler(&curparams) != nsbins) {
+			fprintf(stderr, "%s: invalid sender or different row count: %s\n",
+				progname, next);
+			pclose_al(rcfp);
+			return(1);
+		}
+		goto next_sender;
+	}
+#endif
 	free(active_bins);
 	return(pclose_al(rcfp) < 0);	/* all finished! */
 userr:
+#if defined(_WIN32) || defined(_WIN64)
+	fprintf(stderr, "Windows: repeat --also-sender file before the primary sender to append equal-sized row blocks.\n");
+#endif
 	if (a < argc-2)
 		fprintf(stderr, "%s: unsupported option '%s'\n", progname, argv[a]);
 	fprintf(stderr, "Usage: %s [-v][-bj frac][--sender-bin-mask file][--sample-seed N][--sample-start N][--adaptive-accumulate settings][--path-components total,direct][--path-direct-straight-only][rcontrib options] sender.rad receiver.rad [-i system.oct] [system.rad ..]\n",

@@ -20,7 +20,7 @@ static const char RCSid[] = "$Id$";
 #include "cmatrixalign.h"
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #define ARCH_X86
-	#ifdef _WIN32
+	#ifdef _MSC_VER
     #include <intrin.h>
 		static inline void get_cpuid(int leaf, int subleaf, unsigned int* eax, unsigned int* ebx, unsigned int* ecx, unsigned int* edx) {
 			int cpuInfo[4];

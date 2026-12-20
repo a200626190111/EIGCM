@@ -292,7 +292,8 @@ worker_argv(int wid, char **idstrp)
 	char **av;
 	int i,j;
 
-	snprintf(idbuf, sizeof(idbuf), "%d", wid);
+	snprintf(idbuf, sizeof(idbuf), "%d:%llu", wid,
+			(unsigned long long)(UINT_PTR)rc_result_ready);
 	*idstrp = strdup(idbuf);
 	if (*idstrp == NULL)
 		error(SYSTEM, "out of memory in worker_argv()");
@@ -354,7 +355,20 @@ in_rchild()
 		reseed_worker(rc_worker_id);
 		return(1);
 	}
-	while (nchild < nproc) {	/* fork until target reached */
+	/* One ordinary single-column record fits in one assignment. Do not
+	 * start more workers than records. Keep the parent/worker protocol
+	 * even when the single requested record uses just one worker. */
+	int workers = nproc;
+	if (xres <= 1 && yres > 0 && yres < workers &&
+			accumulate > 0 && accumulate < MAXIQ && !rc_adaptive_accumulate)
+		workers = yres;
+	{
+		SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+		rc_result_ready = CreateEventA(&sa, FALSE, FALSE, NULL);
+		if (!rc_result_ready)
+			error(SYSTEM, "cannot create render result event");
+	}
+	while (nchild < workers) {
 		{
 			char	*idstr = NULL;
 			char	**av = worker_argv(nchild, &idstr);
@@ -435,6 +449,12 @@ end_children(int immed)
 					i);
 			error(WARNING, errmsg);
 	}
+#if defined(_WIN32) || defined(_WIN64)
+	if (rc_result_ready) {
+		CloseHandle(rc_result_ready);
+		rc_result_ready = NULL;
+	}
+#endif
 }
 
 
@@ -443,18 +463,10 @@ end_children(int immed)
 static int
 next_child_nq(int flushing)
 {
-	static size_t	kid_recbytes = 0;	/* expected bytes per worker record */
 	int	i;
 	int	anybusy;
 	int	nqr;
 	int	firstfree;
-
-	if (kid_recbytes == 0) {
-		for (i = 0; i < nmods; i++) {
-			MODCONT	*mp = (MODCONT *)lu_find(&modconttab,modname[i])->data;
-			kid_recbytes += (size_t)DCOLORSIZ * (size_t)mp->nbins;
-		}
-	}
 
 	for (;;) {
 		if (!flushing) {
@@ -463,7 +475,8 @@ next_child_nq(int flushing)
 					return(i);
 			}
 		}
-		nqr = queue_ready();		/* manage output while waiting */
+		/* -c 0 must retain its sole sum until every worker is drained. */
+		nqr = accumulate > 0 ? queue_ready() : 0;
 		if (nqr > 0) {
 			if (!flushing && nqr > nchild) {
 				output_catchup(nqr - nchild);
@@ -485,21 +498,11 @@ next_child_nq(int flushing)
 				anybusy = 1;
 				avail = 0;
 				if (!PeekNamedPipe(kid_h[i], NULL, 0, NULL, &avail, NULL)) {
-					DWORD	exitCode = STILL_ACTIVE;
-					HANDLE	hp = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, kidpr[i].pid);
-					if (hp != NULL) {
-						if (GetExitCodeProcess(hp, &exitCode) && exitCode == 0) {
-							CloseHandle(hp);
-							kida[i].nr = 0;
-							if (firstfree < 0)
-								firstfree = i;
-							continue;
-						}
-						CloseHandle(hp);
-					}
-					error(SYSTEM, "PeekNamedPipe() failed");
+					error(SYSTEM, "render worker exited before returning its record");
 				}
-				if ((size_t)avail >= kid_recbytes) {
+				/* A record can exceed the pipe buffer. Drain the stream
+				 * as soon as the worker has begun writing its record. */
+				if (avail > 0) {
 					queue_results(i);
 					if (firstfree < 0)
 						firstfree = i;
@@ -510,7 +513,10 @@ next_child_nq(int flushing)
 			return(firstfree);
 		if (!anybusy)			/* nothing to wait for */
 			return(-1);
-		Sleep(0);
+		/* A hint wakes the controller, then all busy pipes are checked.
+		 * The timeout also handles oversized writes and worker failures. */
+		if (WaitForSingleObject(rc_result_ready, 20) == WAIT_FAILED)
+			error(SYSTEM, "render result wait failed");
 	}
 }
 #else
@@ -948,10 +954,12 @@ feeder_loop()
 {
 	static int	ignore_warning_given = 0;
 	int			ninq =0;
-	FVECT		orgdir[2*MAXIQ];
+	FVECT		*orgdir = (FVECT *)malloc(sizeof(FVECT)*2*MAXIQ);
 	FVECT		terminator[2];
 	int			i, n;
 
+	if (!orgdir)
+		error(SYSTEM, "out of memory in feeder_loop()");
 	memset(terminator, 0, sizeof(FVECT)*2);
 	/* load rays from stdin & process */
 #ifdef getc_unlocked
@@ -994,11 +1002,14 @@ feeder_loop()
 	}
 	while (next_child_nq(1) >= 0)		/* empty results queue */
 		;
-	if (recover)				/* and from before? */
+	if (recover && out_bq)
 		queue_modifiers();
 	end_children(0);			/* free up file descriptors */
+	nchild = 0;
+	free(orgdir);
 	for (i = 0; i < nmods; i++)
-		mod_output(out_bq->mca[i]);	/*output accumulated record */
+		mod_output(out_bq ? out_bq->mca[i] :
+			(MODCONT *)lu_find(&modconttab,modname[i])->data);
 	end_record();
 	free_binq(out_bq);			/* clean up */
 	lu_done(&ofiletab);

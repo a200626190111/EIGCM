@@ -28,10 +28,10 @@ release; the exposed options correspond to the validated workflow.
 
 ## Platform
 
-The supported release platform is 64-bit Linux. Windows users should use WSL2
-with Ubuntu. The scheduler emits Bash pipelines and `directlobecontrast` uses
-the in-process POSIX Radiance backend, so a native Windows build is not the
-supported workflow.
+Linux x86-64 and the native Windows x64 preview share the same scheduler
+and case files. See [Windows quick start](docs/WINDOWS.md) for the portable
+package, current limitations and cross-platform test results. Linux keeps
+its multi-process embedded renderer and can also use `runtime.shell=native`.
 
 ## Quick start
 

@@ -16,10 +16,6 @@ static const char RCSid[] = "$Id$";
 #include  "random.h"
 #include  "pmap.h"
 
-#ifndef  RCO_BSDF_INSTRUMENT
-#define  RCO_BSDF_INSTRUMENT (getenv("RCO_BSDF_INSTRUMENT") != NULL)
-#endif
-
 #define  MAXCSET	((MAXSET+1)*2-1)	/* maximum check set size */
 
 RNUMBER  raynum = 0;		/* next unique ray number */

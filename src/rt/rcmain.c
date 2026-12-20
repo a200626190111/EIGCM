@@ -27,6 +27,9 @@ int	nchild = 0;			/* number of children (-1 in child) */
 
 int	rc_worker = 0;			/* internal worker mode? */
 int	rc_worker_id = -1;		/* internal worker identifier */
+#if defined(_WIN32) || defined(_WIN64)
+HANDLE	rc_result_ready = NULL;		/* inherited auto-reset event */
+#endif
 
 int	inpfmt = 'a';			/* input format */
 int	outfmt = 'a';			/* output format */
@@ -345,11 +348,33 @@ main(int argc, char *argv[])
 				error(USER, "bad number of processes");
 			break;
 		case 'W':			/* internal: spawned worker mode */
+#if defined(_WIN32) || defined(_WIN64)
+			{
+				char *end;
+				long id;
+				if (argv[i][2] || ++i >= argc)
+					goto badopt;
+				id = strtol(argv[i], &end, 10);
+				if (end == argv[i] || id < 0 || id >= MAXPROCESS)
+					goto badopt;
+				if (*end == ':') {
+					char *start = end+1;
+					rc_result_ready = (HANDLE)(UINT_PTR)strtoull(start, &end, 10);
+					if (end == start)
+						goto badopt;
+				}
+				if (*end)
+					goto badopt;
+				rc_worker_id = (int)id;
+				rc_worker = 1;
+			}
+#else
 			check(2, "i");
 			rc_worker = 1;
 			rc_worker_id = atoi(argv[++i]);
 			if (rc_worker_id < 0)
 				error(USER, "bad worker identifier");
+#endif
 			break;
 		case 'V':			/* output contributions */
 			check_bool(2,contrib);

@@ -9,10 +9,12 @@ static const char RCSid[] = "$Id$";
  *  Created by Greg Ward on 10/17/2024.
  */
 
+#ifndef _WIN32
 #include <unistd.h>
+#include "selcall.h"
+#endif
 #include <ctype.h>
 #include "platform.h"
-#include "selcall.h"
 #include "RcontribSimulManager.h"
 #include "func.h"
 #include "resolu.h"
@@ -53,6 +55,7 @@ struct RcontribMod {
 struct RowAssignment {
 	uint32			row;		// row to do
 	uint32			ac;		// accumulation count
+	uint32			batchSize;	// zero for a conventional accumulated row
 	int32			targetSource;	// exclusive source for this ray tree
 	uint32			pathOrders;	// allowed specular reflection orders
 };
@@ -127,6 +130,7 @@ formstr(int f)
 	return("unknown");
 }
 
+#ifndef _WIN32
 // Standard file data share function
 RdataShare *
 fileDataShare(const char *name, RCOutputOp op, size_t siz)
@@ -170,6 +174,8 @@ mapDataShare(const char *name, RCOutputOp op, size_t siz)
 	}
 	return rds;
 }
+
+#endif
 
 // Set output format ('f', 'd', or 'c')
 bool
@@ -726,6 +732,32 @@ RcontribSimulManager::ComputeRecord(const FVECT orig_direc[])
 	return ComputeRecordTarget(orig_direc, -1);
 }
 
+#ifndef _WIN32
+// Send one bounded packet to a single free child. Unlike an accumulated
+// record, each ray gets its own target, reflection mask and output row.
+bool
+RcontribSimulManager::ComputeTargetRows(const TargetRay *rays, uint32 count)
+{
+	if (!rays || !count || count > MaxTargetRows || !Ready() ||
+			!targetOnlyOutput || accum != 1 || nkids <= 0 ||
+			rInPos >= outList->nRows || count > outList->nRows-rInPos)
+		return false;
+	const int k = GetChild(false);
+	if (k < 0) return false;
+	const RowAssignment header = {rInPos, 1, count, -1, 0};
+	const size_t bytes = count * sizeof(TargetRay);
+	if (writebuf(kid[k].w, &header, sizeof(header)) != sizeof(header) ||
+			writebuf(kid[k].w, rays, bytes) != bytes) {
+		error(SYSTEM, "cannot send targeted rows to child");
+		return false;
+	}
+	kidRow[k].first = rInPos;
+	kidRow[k].count = count;
+	rInPos += count;
+	return true;
+}
+#endif
+
 // Add a ray/bundle with an optional exclusive source to compute next record
 int
 RcontribSimulManager::ComputeRecordTarget(const FVECT orig_direc[],
@@ -738,11 +770,14 @@ RcontribSimulManager::ComputeRecordTarget(const FVECT orig_direc[],
 		error(WARNING, "ComputeRecord() called after last record");
 		return 0;
 	}
+#ifndef _WIN32
 	if (nkids > 0) {			// in parent process?
 		int	k = GetChild(false);	// updates output rows
 		if (k < 0) return -1;		// someone died?
 		RowAssignment	rass;
-		rass.row = kidRow[k] = rInPos++;
+		rass.row = kidRow[k].first = rInPos++;
+		kidRow[k].count = 1;
+		rass.batchSize = 0;
 		rass.ac = accum;
 		rass.targetSource = targetSource;
 		rass.pathOrders = pathOrders;
@@ -754,6 +789,7 @@ RcontribSimulManager::ComputeRecordTarget(const FVECT orig_direc[],
 		}
 		return accum;			// tracing/output happens in child
 	}
+#endif
 	if (NCSAMP != nChan) {
 		error(INTERNAL, "number of color channels must remain fixed");
 		return -1;
@@ -798,6 +834,9 @@ RcontribSimulManager::ComputeRecordTarget(const FVECT orig_direc[],
 int
 RcontribSimulManager::GetChild(bool forceWait)
 {
+#ifdef _WIN32
+	return -1;
+#else
 	if (nkids <= 0)
 		return -1;
 						// take inventory
@@ -805,7 +844,7 @@ RcontribSimulManager::GetChild(bool forceWait)
 	fd_set	readset, errset;
 	FD_ZERO(&readset); FD_ZERO(&errset);
 	for (pn = nkids; pn--; ) {
-		if (kidRow[pn] < 0) {		// child already ready?
+		if (!kidRow[pn].count) {		// child already ready?
 			if (forceWait) continue;
 			return pn;		// good enough
 		}
@@ -825,20 +864,23 @@ RcontribSimulManager::GetChild(bool forceWait)
 	char	buf[sizeof(ROW_DONE)] = "X";
 	pn = -1;				// get flags set by select
 	for (n = nkids; n--; )
-		if (kidRow[n] >= 0 &&
-				FD_ISSET(kid[n].r, &readset) |
-				FD_ISSET(kid[n].r, &errset)) {
+		if (kidRow[n].count &&
+				(FD_ISSET(kid[n].r, &readset) ||
+				 FD_ISSET(kid[n].r, &errset))) {
 						// check for error
 			if (FD_ISSET(kid[n].r, &errset) ||
-					read(kid[n].r, buf, sizeof(ROW_DONE)) <= 0 ||
+					readbuf(kid[n].r, buf, sizeof(ROW_DONE)) != sizeof(ROW_DONE) ||
 					memcmp(buf, ROW_DONE, sizeof(ROW_DONE)))
 				return -1;
 						// update output row counts
-			UpdateRowsDone(kidRow[n]);
-			kidRow[n] = -1;		// flag child available
+			const AssignedRows rows = kidRow[n];
+			kidRow[n].count = 0;
+			for (uint32 i = 0; i < rows.count; ++i)
+				if (!UpdateRowsDone(rows.first+i)) return -1;		// flag child available
 			pn = n;
 		}
 	return pn;
+#endif
 }
 
 // Update row completion bitmap and update outputs (does not change rInPos)
@@ -858,6 +900,12 @@ RcontribSimulManager::UpdateRowsDone(int r)
 	return true;				// up-to-date
 }
 
+#ifdef _WIN32
+// The embedded renderer has process-global state. The standalone
+// rcontrib.exe still uses its own Windows worker pool in rc3.c.
+int RcontribSimulManager::StopKids(int) { return 0; }
+int RcontribSimulManager::SetThreadCount(int) { return 1; }
+#else
 // Run rcontrib child process (never returns)
 void
 RcontribSimulManager::RunChild()
@@ -868,26 +916,48 @@ RcontribSimulManager::RunChild()
 
 	accum = 0;
 	errno = 0;
-	while ((nr = read(0, &rass, sizeof(rass))) == sizeof(rass)) {
-		if (!rass.ac) {
-			error(CONSISTENCY, "bad accumulator count in child");
-			exit(1);
-		}
-		if (rass.ac > accum) {
-			efree(vecList);
-			vecList = (FVECT *)emalloc(sizeof(FVECT)*2*rass.ac);
-		}
-		accum = rass.ac;
-		rInPos = rass.row;
+	TargetRay packet[MaxTargetRows];
+	while ((nr = readbuf(0, &rass, sizeof(rass))) == sizeof(rass)) {
+		if (rass.batchSize) {
+			if (rass.ac != 1 || !targetOnlyOutput ||
+					rass.batchSize > MaxTargetRows ||
+					rass.row >= outList->nRows ||
+					rass.batchSize > outList->nRows-rass.row)
+				exit(1);
+			const size_t bytes = rass.batchSize * sizeof(TargetRay);
+			if (readbuf(0, packet, bytes) != bytes)
+				exit(1);
+			// ComputeRecordTarget never advances rInPos in a child.
+			const uint32 previous = accum;
+			accum = 1;
+			for (uint32 i = 0; i < rass.batchSize; ++i) {
+				rInPos = rass.row+i;
+				if (ComputeRecordTarget(packet[i].originDirection,
+						packet[i].source, packet[i].orders) != 1)
+					exit(1);
+			}
+			accum = previous;
+		} else {
+			if (!rass.ac) {
+				error(CONSISTENCY, "bad accumulator count in child");
+				exit(1);
+			}
+			if (rass.ac > accum) {
+				efree(vecList);
+				vecList = (FVECT *)emalloc(sizeof(FVECT)*2*rass.ac);
+			}
+			accum = rass.ac;
+			rInPos = rass.row;
 
-		if (readbuf(0, vecList, sizeof(FVECT)*2*accum) !=
-					sizeof(FVECT)*2*accum)
-			break;
+			if (readbuf(0, vecList, sizeof(FVECT)*2*accum) !=
+						sizeof(FVECT)*2*accum)
+				exit(1);
 
-		if (ComputeRecordTarget(vecList, rass.targetSource,
-							rass.pathOrders) <= 0)
-			exit(1);
-						// signal this row is done
+			if (ComputeRecordTarget(vecList, rass.targetSource,
+								rass.pathOrders) <= 0)
+				exit(1);
+		}
+						// signal completion of all assigned rows
 		if (write(1, ROW_DONE, sizeof(ROW_DONE)) != sizeof(ROW_DONE))
 			exit(1);
 	}
@@ -910,7 +980,7 @@ RcontribSimulManager::StartKids(int n2go)
 
 	n2go += nkids;		// => desired brood size
 	kid = (SUBPROC *)erealloc(kid, sizeof(SUBPROC)*n2go);
-	kidRow = (int32 *)erealloc(kidRow, sizeof(int32)*n2go);
+	kidRow = (AssignedRows *)erealloc(kidRow, sizeof(*kidRow)*n2go);
 
 	fflush(stdout);				// shouldn't use, anyway
 	while (nkids < n2go) {
@@ -930,7 +1000,7 @@ RcontribSimulManager::StartKids(int n2go)
 			error(SYSTEM, "cannot fork worker process");
 			return false;
 		}
-		kidRow[nkids++] = -1;		// newborn is ready
+		kidRow[nkids++].count = 0;		// newborn is ready
 	}
 	return true;
 }
@@ -986,3 +1056,4 @@ RcontribSimulManager::SetThreadCount(int nt)
 	}
 	return NThreads();
 }
+#endif

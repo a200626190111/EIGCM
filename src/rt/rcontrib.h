@@ -19,6 +19,9 @@ extern int		nchild;		/* number of children (-1 in child) */
 
 extern int		rc_worker;	/* internal worker mode? */
 extern int		rc_worker_id;	/* internal worker identifier */
+#if defined(_WIN32) || defined(_WIN64)
+extern HANDLE		rc_result_ready;
+#endif
 
 extern int		inpfmt;		/* input format */
 extern int		outfmt;		/* output format */

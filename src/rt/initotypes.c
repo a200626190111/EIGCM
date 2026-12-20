@@ -6,6 +6,7 @@ static const char RCSid[] = "$Id: initotypes.c,v 2.35 2025/05/29 16:42:28 greg E
  */
 
 #include  "copyright.h"
+#include  <stdlib.h>
 
 #include  "ray.h"
 #include  "otypes.h"
@@ -14,11 +15,18 @@ static const char RCSid[] = "$Id: initotypes.c,v 2.35 2025/05/29 16:42:28 greg E
 
 
 FUN  ofun[NUMOTYPE] = INIT_OTYPE;
+int  rco_bsdf_instrument;
+int  rco_trans_gauss_instrument;
 
 
 void
 initotypes(void)			/* initialize ofun array */
 {
+	/* Read trace switches once per renderer initialization. Scanning the
+	 * environment at each bounce dominates small scenes on Windows. */
+	rco_bsdf_instrument = getenv("RCO_BSDF_INSTRUMENT") != NULL;
+	rco_trans_gauss_instrument = getenv("RCO_TRANS_GAUSS_INSTRUMENT") != NULL;
+
 	ofun[OBJ_SPHERE].funp =
 	ofun[OBJ_BUBBLE].funp = o_sphere;
 	ofun[OBJ_FACE].funp = o_face;

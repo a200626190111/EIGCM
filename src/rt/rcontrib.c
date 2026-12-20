@@ -16,10 +16,6 @@ static const char RCSid[] = "$Id$";
 #include "rfluxmtx_protocol.h"
 #include "source.h"
 
-#ifndef  RCO_BSDF_INSTRUMENT
-#define  RCO_BSDF_INSTRUMENT (getenv("RCO_BSDF_INSTRUMENT") != NULL)
-#endif
-
 CUBE	thescene;			/* our scene */
 OBJECT	nsceneobjs;			/* number of objects in our scene */
 
@@ -555,8 +551,12 @@ rcinit(void)
 	if (nproc > MAXPROCESS)
 		sprintf(errmsg, "too many processes requested -- reducing to %d",
 				nproc = MAXPROCESS);
+#if !defined(_WIN32) && !defined(_WIN64)
+	/* Only forked workers inherit preloaded scene data. Windows starts
+	 * independent executables, so load materials on demand as in -n 1. */
 	if (nproc > 1)
-		cow_memshare();		/* preload auxiliary data */
+		cow_memshare();
+#endif
 	trace = trace_contrib;		/* set up trace call-back */
 	rc_enable_path_filter();
 	for (i = 0; i < nsources; i++)	/* tracing to sources as well */
@@ -720,6 +720,10 @@ done_contrib(void)
 		memset(mp->cbin, 0, DCOLORSIZ*mp->nbins);
 	}
 	end_record();			/* end lines & flush if time */
+#if defined(_WIN32) || defined(_WIN64)
+	if (rc_worker && rc_result_ready)
+		SetEvent(rc_result_ready);
+#endif
 
 	account = accumulate;		/* reset accumulation counter */
 }

@@ -14,6 +14,9 @@ struct DirectLobeRay {
 };
 
 struct DirectLobeSensor {
+#ifdef _WIN32
+    std::size_t view_index = 0;
+#endif
     std::array<double, 3> origin;
     std::array<double, 3> direction;
 };
@@ -30,7 +33,7 @@ public:
                       const std::vector<std::string> &render_options);
     ~DirectLobeBackend();
 
-    void load_scene(const std::string &octree);
+    void load_scene(const std::string &octree, bool batch_sun = false);
     void set_window_mirrors(const std::vector<std::string> &materials);
     std::vector<float> trace(const std::vector<std::string> &modifiers,
                              const std::vector<DirectLobeRay> &rays,

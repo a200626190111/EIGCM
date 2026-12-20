@@ -94,23 +94,13 @@ add_executable(specularcontrast
   specularcontrast.cpp
   specularcontrast_options.cpp)
 target_compile_features(specularcontrast PRIVATE cxx_std_11)
-if(NOT WIN32)
-  target_sources(specularcontrast PRIVATE
-    specular_rcontrib_backend.cpp
-    ../rt/RcontribSimulManager.cpp
-    ../rt/RtraceSimulManager.cpp
-    ../rt/RdataShareFile.cpp
-    ../rt/RdataShareMap.cpp
-  )
-  target_compile_definitions(specularcontrast PRIVATE
-    SPECULARCONTRIB_BUILTIN_RCONTRIB=1)
-  target_include_directories(specularcontrast PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/../rt")
-  target_link_libraries(specularcontrast
-    raycalls radiance cpprad rtrad Threads::Threads)
+if(WIN32)
+  set(eigcm_data_sources ../rt/RdataShareWin.cpp)
 else()
-  target_link_libraries(specularcontrast rtrad Threads::Threads)
+  set(eigcm_data_sources ../rt/RdataShareFile.cpp ../rt/RdataShareMap.cpp)
 endif()
+target_sources(specularcontrast PRIVATE specular_rcontrib_backend.cpp)
+target_compile_definitions(specularcontrast PRIVATE SPECULARCONTRIB_BUILTIN_RCONTRIB=1)
 
 if(NOT WIN32)
   add_custom_target(specularcontrast_regression
@@ -126,26 +116,33 @@ add_executable(ttsuncontrast ttsuncontrast.cpp)
 target_compile_features(ttsuncontrast PRIVATE cxx_std_11)
 target_link_libraries(ttsuncontrast rtrad Threads::Threads)
 
-if(NOT WIN32)
-  add_executable(directlobecontrast
-    directlobecontrast.cpp
-    direct_lobe_backend.cpp
-    direct_lobe_proposals.cpp
+add_executable(directlobecontrast
+  directlobecontrast.cpp direct_lobe_backend.cpp direct_lobe_proposals.cpp)
+target_compile_features(directlobecontrast PRIVATE cxx_std_11)
+if(WIN32)
+  target_sources(directlobecontrast PRIVATE direct_sun_windows.cpp)
+  target_sources(specularcontrast PRIVATE specular_windows.cpp)
+endif()
+foreach(tool directlobecontrast specularcontrast)
+  target_sources(${tool} PRIVATE
     ../rt/RcontribSimulManager.cpp
     ../rt/RtraceSimulManager.cpp
-    ../rt/RdataShareFile.cpp
-    ../rt/RdataShareMap.cpp
+    ${eigcm_data_sources}
   )
-  target_compile_features(directlobecontrast PRIVATE cxx_std_11)
-  target_include_directories(directlobecontrast PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/../rt")
-  target_link_libraries(directlobecontrast
-    raycalls radiance cpprad rtrad Threads::Threads)
-  install(TARGETS directlobecontrast RUNTIME DESTINATION "bin")
-endif()
+  target_link_libraries(${tool} raycalls radiance cpprad rtrad Threads::Threads)
+endforeach()
+install(TARGETS directlobecontrast RUNTIME DESTINATION "bin")
 
 #the next few libraries all need to include header files from the rt directory
-include_directories("${CMAKE_CURRENT_SOURCE_DIR}/../rt")
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND NOT MSVC)
+  # Keep rt/version out of the standard <version> header search path.
+  include_directories("$<$<COMPILE_LANGUAGE:C>:${CMAKE_CURRENT_SOURCE_DIR}/../rt>")
+  foreach(tool directlobecontrast specularcontrast ttsuncontrast)
+    target_compile_options(${tool} PRIVATE "-iquote${CMAKE_CURRENT_SOURCE_DIR}/../rt")
+  endforeach()
+else()
+  include_directories("${CMAKE_CURRENT_SOURCE_DIR}/../rt")
+endif()
 
 add_executable(ranimove ranimove.c ranimove1.c ranimove2.c)
 target_link_libraries(ranimove raycalls radiance rtrad)

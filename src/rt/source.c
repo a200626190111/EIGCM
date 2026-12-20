@@ -16,10 +16,6 @@ static const char RCSid[] = "$Id$";
 #include  "pmapsrc.h"
 #include  "pmapmat.h"
 
-#ifndef  RCO_BSDF_INSTRUMENT
-#define  RCO_BSDF_INSTRUMENT (getenv("RCO_BSDF_INSTRUMENT") != NULL)
-#endif
-
 #ifndef MAXSSAMP
 #define MAXSSAMP	16		/* maximum samples per ray */
 #endif

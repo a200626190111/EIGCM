@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import argparse
 import configparser
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import dataclasses
 import datetime as _dt
 import hashlib
@@ -26,6 +28,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -33,7 +36,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 
-VERSION = "0.2.0"
+VERSION = "0.3.8"
 
 MATERIAL_TYPES = {
     "plastic",
@@ -219,6 +222,7 @@ class FenestrationSurface:
     centroid: Tuple[float, float, float]
     area: float
     xml: str = ""
+    bsdf_flipped: bool = False
 
 
 @dataclass
@@ -277,6 +281,7 @@ class DetectionResult:
                     "centroid": item.centroid,
                     "area": item.area,
                     "xml": item.xml,
+                    "bsdf_flipped": item.bsdf_flipped,
                 }
                 for item in self.fenestration_surfaces
             ],
@@ -317,6 +322,9 @@ class Step:
     outputs: List[str]
     inputs: List[str] = field(default_factory=list)
     tools: List[str] = field(default_factory=list)
+    # Consecutive groups of independent pipelines. Finish each group before
+    # opening any input or output in the next one. Empty means serial.
+    pipeline_groups: Tuple[int, ...] = ()
 
     def to_dict(self) -> Dict[str, object]:
         return dataclasses.asdict(self)
@@ -466,6 +474,8 @@ class Settings:
 
 
 def split_config_list(value: str) -> List[str]:
+    if os.name == "nt":
+        value = value.replace("\\", "/")
     if not value.strip():
         return []
     if "\n" in value:
@@ -924,7 +934,8 @@ def detect_fenestration_surfaces(
         else:
             target = geometry_center
         toward_interior = vector_subtract(target, centroid)
-        if vector_dot(normal, toward_interior) < 0:
+        flipped = vector_dot(normal, toward_interior) < 0
+        if flipped:
             vertices = list(reversed(vertices))
             normal = (-normal[0], -normal[1], -normal[2])
         xml = xml_path_from_primitive(material)
@@ -941,6 +952,7 @@ def detect_fenestration_surfaces(
                 centroid=centroid,
                 area=area,
                 xml=xml,
+                bsdf_flipped=material.kind in BSDF_TYPES and flipped,
             )
         )
     return surfaces
@@ -1165,60 +1177,195 @@ def infer_open_scene(scene_paths: Sequence[str]) -> List[str]:
     return []
 
 
+# Numerical seam tolerance in scene units, independent of the plane tolerance.
+EDGE_EPS = 1e-6
+
+
+def share_window_edge(a: FenestrationSurface, b: FenestrationSurface) -> bool:
+    """Test for a shared segment in 3D, including partial or reversed edges."""
+    for i, start in enumerate(a.vertices):
+        edge = vector_subtract(a.vertices[i - 1], start)
+        length = vector_length(edge)
+        if length <= EDGE_EPS:
+            continue
+        axis = normalized(edge)
+        # Project the second polygon onto the first edge's supporting line.
+        # Both endpoints of a matching edge must be on that line.
+        projections = []
+        for vertex in b.vertices:
+            delta = vector_subtract(vertex, start)
+            along = vector_dot(delta, axis)
+            error2 = sum((delta[k] - along * axis[k]) ** 2 for k in range(3))
+            projections.append(along if error2 <= EDGE_EPS ** 2 else None)
+        for j, p in enumerate(projections):
+            q = projections[j - 1]
+            if p is not None and q is not None:
+                overlap = min(length, max(p, q)) - max(0.0, min(p, q))
+                if overlap > EDGE_EPS:
+                    return True
+    return False
+
+
+def compatible_window_planes(
+    a: FenestrationSurface, b: FenestrationSurface, cosine: float, distance: float
+) -> bool:
+    """Check both finite apertures against the other's plane, before receiver offset."""
+    if vector_dot(a.normal, b.normal) < cosine - 1e-12:
+        return False
+    for surface, plane in ((a, b), (b, a)):
+        for vertex in surface.vertices:
+            delta = vector_subtract(vertex, plane.centroid)
+            if abs(vector_dot(delta, plane.normal)) > distance + 1e-12:
+                return False
+    return True
+
+
+def cluster_windows(
+    surfaces: Sequence[FenestrationSurface], cosine: float, distance: float
+) -> List[List[FenestrationSurface]]:
+    """Group windows of one optical type by connectivity, then by coplanarity."""
+    bounds = [
+        [(min(axis), max(axis)) for axis in zip(*s.vertices)] for s in surfaces
+    ]
+
+    def adjacent(i: int, j: int) -> bool:
+        for (lo, hi), (other_lo, other_hi) in zip(bounds[i], bounds[j]):
+            if lo > other_hi + EDGE_EPS or other_lo > hi + EDGE_EPS:
+                return False
+        return share_window_edge(surfaces[i], surfaces[j])
+
+    # A late pane can bridge multiple chains. Check the full angular span
+    # across each proposed union, including non-neighbours.
+    chains: List[List[int]] = []
+    for i in range(len(surfaces)):
+        joined = [i]
+        remaining = []
+        for chain in chains:
+            if any(adjacent(i, j) for j in chain) and all(
+                vector_dot(surfaces[j].normal, surfaces[k].normal) >= cosine - 1e-12
+                for j in chain for k in joined
+            ):
+                joined.extend(chain)
+            else:
+                remaining.append(chain)
+        remaining.append(joined)
+        chains = remaining
+
+    # Only wholly coplanar groups can absorb disconnected panes.
+    planar: List[List[FenestrationSurface]] = []
+    folded: List[List[FenestrationSurface]] = []
+    for chain in sorted(chains, key=min):
+        panes = [surfaces[i] for i in sorted(chain)]
+        if not all(
+            compatible_window_planes(a, b, cosine, distance)
+            for i, a in enumerate(panes) for b in panes[:i]
+        ):
+            folded.append(panes)
+            continue
+        for group in planar:
+            if all(
+                compatible_window_planes(a, b, cosine, distance)
+                for a in group for b in panes
+            ):
+                group.extend(panes)
+                break
+        else:
+            planar.append(panes)
+    return planar + folded
+
+
+def window_cosine(settings: Settings) -> float:
+    tolerance = settings.getfloat(
+        "auto_window_groups", "orientation_tolerance_deg", 1.0
+    )
+    if not 0 < tolerance <= 45:
+        raise SchedulerError(
+            "auto_window_groups.orientation_tolerance_deg must be in (0, 45]"
+        )
+    return math.cos(math.radians(tolerance))
+
+
+def window_optics(surface: FenestrationSurface) -> Tuple[str, str, str, bool]:
+    return surface.material, surface.material_kind, surface.xml, surface.bsdf_flipped
+
+
+def surface_group(
+    settings: Settings, name: str, panes: Sequence[FenestrationSurface], section: str = ""
+) -> WindowGroup:
+    """Build the same MF receiver for selected and automatically clustered panes."""
+    defaults = "auto_window_groups"
+    normal = weighted_group_normal(panes)
+    mf = settings.getint("radiance", "mf", 1)
+    offset = settings.getfloat(defaults, "receiver_offset", 0.05)
+    out = required_path(settings, "scene", "out")
+    receiver = out.rstrip("/\\") + "/receivers/{}_mf{}.rad".format(clean_id(name), mf)
+    mode = "bsdf" if panes[0].material_kind in BSDF_TYPES else "geometry"
+    xml = panes[0].xml
+    if section:
+        requested = settings.get(section, "mode", "auto").lower()
+        if requested not in {"auto", mode, "precomputed"}:
+            raise SchedulerError("{}.mode conflicts with the selected {} surfaces".format(section, mode))
+        if requested == "precomputed":
+            mode = requested
+        xml = settings.path_value(section, "xml") or xml
+
+    def paths(key: str) -> List[str]:
+        return (settings.path_list(section, key) if section else []) or settings.path_list(defaults, key)
+
+    open_scene = []
+    if mode == "bsdf":
+        open_scene = paths("open_scene") or infer_open_scene(settings.path_list("scene", "scene"))
+    return WindowGroup(
+        name=name, receiver=receiver, mode=mode, xml=xml,
+        open_scene=open_scene,
+        open_materials=paths("open_materials"),
+        open_black_materials=paths("open_black_materials"),
+        tds_total=settings.path_value(section, "tds_total") if section else "",
+        tds_direct=settings.path_value(section, "tds_direct") if section else "",
+        auto_detected=not section,
+        materials=[panes[0].material],
+        surface_names=[pane.name for pane in panes],
+        inward_normal=list(normal),
+        receiver_content=receiver_content(name, panes, normal, offset, mf),
+    )
+
+
 def discover_window_groups(
-    settings: Settings, detection: DetectionResult
+    settings: Settings, detection: DetectionResult,
+    claimed: Iterable[str] = (), reserved: Iterable[str] = (),
 ) -> List[WindowGroup]:
     include = set(settings.getlist("auto_window_groups", "material_include"))
     exclude = set(settings.getlist("auto_window_groups", "material_exclude"))
+    skip = set(claimed).union(settings.getlist("auto_window_groups", "surface_exclude"))
     minimum_area = settings.getfloat("auto_window_groups", "minimum_area", 0.01)
-    tolerance = settings.getfloat(
-        "auto_window_groups", "orientation_tolerance_deg", 5.0
-    )
-    offset = settings.getfloat("auto_window_groups", "receiver_offset", 0.05)
-    if tolerance <= 0 or tolerance > 45:
+    cosine = window_cosine(settings)
+    plane_tolerance = settings.getfloat("auto_window_groups", "plane_tolerance", 0.01)
+    if not math.isfinite(plane_tolerance) or plane_tolerance < 0:
         raise SchedulerError(
-            "auto_window_groups.orientation_tolerance_deg must be in (0, 45]"
+            "auto_window_groups.plane_tolerance must be finite and non-negative"
         )
     candidates = [
         item
         for item in detection.fenestration_surfaces
         if item.area >= minimum_area
+        and item.name not in skip
         and (not include or item.material in include)
         and item.material not in exclude
     ]
-    clusters: List[List[FenestrationSurface]] = []
-    cosine = math.cos(math.radians(tolerance))
+    by_optics: Dict[Tuple[str, str, str, bool], List[FenestrationSurface]] = {}
     for surface in sorted(candidates, key=lambda item: (item.material, item.name)):
-        destination: Optional[List[FenestrationSurface]] = None
-        for cluster in clusters:
-            representative = weighted_group_normal(cluster)
-            first = cluster[0]
-            same_optics = (
-                first.material == surface.material
-                and first.material_kind == surface.material_kind
-                and first.xml == surface.xml
-            )
-            if same_optics and vector_dot(representative, surface.normal) >= cosine:
-                destination = cluster
-                break
-        if destination is None:
-            clusters.append([surface])
-        else:
-            destination.append(surface)
+        by_optics.setdefault(window_optics(surface), []).append(surface)
+    clusters = []
+    for surfaces in by_optics.values():
+        clusters.extend(cluster_windows(surfaces, cosine, plane_tolerance))
+    for cluster in clusters:
+        cluster.sort(key=lambda s: s.name)
+    clusters.sort(key=lambda group: (group[0].material, group[0].name))
 
     labels = [orientation_name(weighted_group_normal(cluster)) for cluster in clusters]
     label_counts = {label: labels.count(label) for label in set(labels)}
-    out = required_path(settings, "scene", "out")
-    mf = settings.getint("radiance", "mf", 1)
-    global_open_scene = settings.path_list("auto_window_groups", "open_scene")
-    if not global_open_scene:
-        global_open_scene = infer_open_scene(settings.path_list("scene", "scene"))
-    global_open_materials = settings.path_list("auto_window_groups", "open_materials")
-    global_open_black = settings.path_list(
-        "auto_window_groups", "open_black_materials"
-    )
     groups: List[WindowGroup] = []
-    used_names: Set[str] = set()
+    used_names = set(reserved)
     for cluster, label in zip(clusters, labels):
         material = cluster[0].material
         base_name = label
@@ -1230,41 +1377,59 @@ def discover_window_groups(
             name = "{}_{}".format(base_name, suffix)
             suffix += 1
         used_names.add(name)
-        normal = weighted_group_normal(cluster)
-        mode = "bsdf" if cluster[0].material_kind in BSDF_TYPES else "geometry"
-        receiver = out.rstrip("/\\") + "/receivers/{}_mf{}.rad".format(
-            clean_id(name), mf
-        )
-        groups.append(
-            WindowGroup(
-                name=name,
-                receiver=receiver,
-                mode=mode,
-                xml=cluster[0].xml,
-                open_scene=list(global_open_scene) if mode == "bsdf" else [],
-                open_materials=list(global_open_materials),
-                open_black_materials=list(global_open_black),
-                auto_detected=True,
-                materials=sorted({item.material for item in cluster}),
-                surface_names=[item.name for item in cluster],
-                inward_normal=[normal[0], normal[1], normal[2]],
-                receiver_content=receiver_content(name, cluster, normal, offset, mf),
-            )
-        )
+        groups.append(surface_group(settings, name, cluster))
     return groups
 
 
 def read_window_groups(settings: Settings, detection: DetectionResult) -> List[WindowGroup]:
     explicit_groups: List[WindowGroup] = []
     detected_xml = [item.path for item in detection.bsdf_files]
+    by_name: Dict[str, List[FenestrationSurface]] = {}
+    for pane in detection.fenestration_surfaces:
+        by_name.setdefault(pane.name, []).append(pane)
+    claimed: Dict[str, str] = {}
+    reserved: Set[str] = set()
+    group_ids: Set[str] = set()
     for section in settings.parser.sections():
         lowered = section.lower()
         if not (lowered.startswith("windowgroup:") or lowered.startswith("windowgroup ")):
             continue
         name = re.split(r"[: ]", section, maxsplit=1)[1].strip()
+        identifier = clean_id(name)
+        if not identifier or identifier in group_ids:
+            raise SchedulerError("Empty or duplicate window group identifier in [{}]".format(section))
+        group_ids.add(identifier)
         receiver = settings.path_value(section, "receiver")
+        selected = settings.getlist(section, "surfaces")
+        if selected:
+            if receiver:
+                raise SchedulerError("{} must specify either surfaces or receiver".format(section))
+            panes: List[FenestrationSurface] = []
+            cosine = window_cosine(settings)
+            for key in selected:
+                matches = by_name.get(key, [])
+                if not matches:
+                    raise SchedulerError(
+                        "{}: unknown window polygon {!r}. Check the names with inspect.".format(section, key)
+                    )
+                if len(matches) > 1:
+                    raise SchedulerError("{}: ambiguous window polygon {!r}".format(section, key))
+                if key in claimed:
+                    raise SchedulerError(
+                        "{}: polygon {!r} already selected in {}".format(section, key, claimed[key])
+                    )
+                pane = matches[0]
+                if panes and window_optics(panes[0]) != window_optics(pane):
+                    raise SchedulerError("{}: incompatible window optics for {!r}".format(section, key))
+                if any(vector_dot(pane.normal, other.normal) < cosine - 1e-12 for other in panes):
+                    raise SchedulerError("{}: {!r} exceeds orientation_tolerance_deg".format(section, key))
+                claimed[key] = section
+                panes.append(pane)
+            reserved.add(identifier)
+            explicit_groups.append(surface_group(settings, name, panes, section))
+            continue
         if not receiver:
-            raise SchedulerError("{}.receiver is required".format(section))
+            raise SchedulerError("{} requires surfaces or receiver".format(section))
         xml = settings.path_value(section, "xml")
         mode = settings.get(section, "mode", "auto").lower()
         if mode == "auto":
@@ -1290,7 +1455,9 @@ def read_window_groups(settings: Settings, detection: DetectionResult) -> List[W
         )
     enabled_value = settings.get("auto_window_groups", "enabled", "auto").lower()
     if enabled_value == "auto":
-        auto_enabled = not explicit_groups
+        # Legacy receiver files can cover arbitrary panes. Preserve their
+        # opt-in behaviour, but automatically group any unclaimed surfaces.
+        auto_enabled = all(group.surface_names for group in explicit_groups)
     elif enabled_value in {"1", "yes", "true", "on", "enabled"}:
         auto_enabled = True
     elif enabled_value in {"0", "no", "false", "off", "disabled"}:
@@ -1299,13 +1466,13 @@ def read_window_groups(settings: Settings, detection: DetectionResult) -> List[W
         raise SchedulerError(
             "auto_window_groups.enabled must be auto, true, or false"
         )
-    automatic = discover_window_groups(settings, detection) if auto_enabled else []
+    automatic = discover_window_groups(settings, detection, claimed, reserved) if auto_enabled else []
     merged = {group.name: group for group in automatic}
     for group in explicit_groups:
         merged[group.name] = group
     groups = list(merged.values())
     groups.sort(key=lambda item: item.name)
-    if auto_enabled and not automatic:
+    if auto_enabled and not groups:
         detection.warnings.append(
             "Automatic window grouping found no polygon using a transmitting or BSDF material."
         )
@@ -1401,6 +1568,44 @@ def required_path(settings: Settings, section: str, option: str) -> str:
     return value
 
 
+def static_xform_inputs(scene: Path, cwd: Path) -> Optional[Tuple[List[str], List[str]]]:
+    """Recognize a list of plain xform includes. Reject dynamic shell input."""
+    sources: List[str] = []
+    dependencies: List[str] = [str(scene)]
+    # Only batch literal file names and simple translated instances. In
+    # particular, leave pipes, variables and external generators to oconv.
+    filename = r"([A-Za-z0-9_.][A-Za-z0-9_./-]*\.rad)"
+    instance = re.compile(r"!xform -n [\w.-]+ -t (?:[-+0-9.eE]+ ){3}" + filename)
+    try:
+        for line in scene.read_bytes().decode("latin1").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            match = re.fullmatch(r"!xform " + filename, line)
+            if not match:
+                return None
+            name = match.group(1)
+            child = cwd / name
+            sources.append(name)
+            dependencies.append(str(child))
+            for nested in child.read_bytes().decode("latin1").splitlines():
+                if not nested.lstrip().startswith("!"):
+                    continue
+                sub = instance.fullmatch(nested.strip())
+                if not sub:
+                    return None
+                leaf = child.parent / sub.group(1)
+                if str(leaf) not in dependencies:
+                    if re.search(rb"(?m)^\s*!", leaf.read_bytes()):
+                        return None
+                    dependencies.append(str(leaf))
+    except OSError:
+        return None
+    if not sources or sum(len(s) + 1 for s in sources) > 24000:
+        return None
+    return sources, dependencies
+
+
 class PlanBuilder:
     def __init__(
         self,
@@ -1426,6 +1631,13 @@ class PlanBuilder:
             except ValueError as exc:
                 raise SchedulerError("scene.nview must be auto or an integer") from exc
         self.nproc = settings.getint("scene", "nproc", os.cpu_count() or 1)
+        self.parallel_pairs = (os.name == "nt" and self.nproc >= 2 and
+                               settings.getbool("runtime", "parallel_pairs", True))
+        # The direct daylight pass uses -ab 0, so leave most workers
+        # for the multi-bounce pass. Both view passes use the same settings.
+        self.daylight_workers = self.nproc - 1 if self.parallel_pairs else self.nproc
+        self.direct_workers = 1 if self.parallel_pairs else self.nproc
+        self.view_workers = self.nproc // 2 if self.parallel_pairs else self.nproc
         self.weather = required_path(settings, "scene", "weather")
         self.sky_receiver = required_path(settings, "scene", "sky_receiver")
         self.materials = settings.path_list("scene", "materials")
@@ -1442,6 +1654,7 @@ class PlanBuilder:
             raise SchedulerError("radiance.photometric_weights must contain three values")
         self.cross_terms = settings.getbool("dcglare2", "cross_terms", True)
         self._group_results: Dict[str, Dict[str, str]] = {}
+        self._expanded_scenes: Dict[str, str] = {}
         self._bsdf_transfer_cache: Dict[Tuple[object, ...], Tuple[str, str]] = {}
         self.include_direct_ev, _ = auto_bool(
             settings,
@@ -1476,6 +1689,7 @@ class PlanBuilder:
         outputs: Sequence[str],
         inputs: Sequence[str] = (),
         tools: Sequence[str] = (),
+        pipeline_groups: Tuple[int, ...] = (),
     ) -> None:
         self.steps.append(
             Step(
@@ -1486,6 +1700,7 @@ class PlanBuilder:
                 outputs=list(outputs),
                 inputs=list(inputs),
                 tools=list(tools),
+                pipeline_groups=pipeline_groups if self.parallel_pairs else (),
             )
         )
 
@@ -1561,9 +1776,33 @@ class PlanBuilder:
             [sky, direct, suns, sunmods],
             [self.weather],
             [gendaymtx],
+            pipeline_groups=(2,),
         )
 
+    def prepare_geometry(self, paths: List[str]) -> List[str]:
+        if not self.s.getbool("runtime", "reuse_xform", os.name == "nt"):
+            return paths
+        cwd = host_path(self.s.path_value("scene", "root", str(self.s.base_dir)))
+        result = []
+        for path in paths:
+            if path not in self._expanded_scenes:
+                parsed = static_xform_inputs(host_path(path), cwd)
+                if not parsed:
+                    self._expanded_scenes[path] = path
+                else:
+                    sources, dependencies = parsed
+                    tool = self.s.command("xform")
+                    key = hashlib.sha256((str(cwd) + "\0" + path + "\0" + tool).encode()).hexdigest()[:12]
+                    expanded = self.p("expanded_" + key + ".rad")
+                    self.add("expand_" + key, "prepare", "Expand static geometry once",
+                             join_args([tool] + sources) + " > " + q(expanded),
+                             [expanded], dependencies, [tool])
+                    self._expanded_scenes[path] = expanded
+            result.append(self._expanded_scenes[path])
+        return result
+
     def add_octrees(self) -> None:
+        self.scene = self.prepare_geometry(self.scene)
         oconv = self.s.command("oconv")
         model = self.p("model.oct")
         black = self.p("model_black.oct")
@@ -1678,6 +1917,7 @@ class PlanBuilder:
                 [total_coeff, direct_coeff],
                 [self.p("model.oct"), self.views, self.sky_receiver],
                 [rfluxmtx, "rcrop", "getinfo", "rlam", "rcollate"],
+                pipeline_groups=(1, 2, 2, 2),
             )
         else:
             command = """{rflux} -u- -I+ -y {nview} -ab {ab} -ad {ad} -lw {lw} -n {nproc} \\
@@ -1744,12 +1984,13 @@ class PlanBuilder:
             [total, direct, background],
             [total_coeff, direct_coeff, sky, direct_sky],
             [dctimestep, rmtxop],
+            pipeline_groups=(2, 1),
         )
 
     def compile_group_open_octrees(self, group: WindowGroup) -> Tuple[str, str]:
         real_materials = group.open_materials or self.materials
         black_materials = group.open_black_materials or self.black_materials
-        open_scene = group.open_scene
+        open_scene = self.prepare_geometry(group.open_scene)
         if not open_scene:
             raise SchedulerError(
                 "windowgroup:{} uses mode=bsdf and requires open_scene, unless precomputed "
@@ -1818,7 +2059,7 @@ class PlanBuilder:
             ab=ab,
             ad=ad,
             lw=lw,
-            nproc=self.nproc,
+            nproc=self.view_workers,
             receiver=q(group.receiver),
             real_octree=q(real_octree),
             black_octree=q(black_octree),
@@ -1834,6 +2075,7 @@ class PlanBuilder:
             [vtotal, vdirect],
             [real_octree, black_octree, group.receiver, self.views],
             [rfluxmtx],
+            pipeline_groups=(2,),
         )
         self._group_results[group.name] = {
             "receiver": group.receiver,
@@ -1859,14 +2101,15 @@ class PlanBuilder:
         command = """{rflux} -v -u- -ff -ab {ab} -ad {ad} -lw {lw} -c {rays} -n {nproc} \\
   {receiver} {sky_receiver} -i {model} > {total_d}
 {rflux} -v -u- -ff -ab 0 -ad {ad} -ss {ss} -st 0 -lr 2 -lw {lw} \\
-  -c {rays} -n {nproc} --direct-specular-only {receiver} {sky_receiver} \\
+  -c {rays} -n {direct_workers} --direct-specular-only {receiver} {sky_receiver} \\
   -i {model} > {direct_d}""".format(
             rflux=q(rfluxmtx),
             ab=ab,
             ad=ad,
             lw=lw,
             rays=rays,
-            nproc=self.nproc,
+            nproc=self.daylight_workers,
+            direct_workers=self.direct_workers,
             receiver=q(group.receiver),
             sky_receiver=q(self.sky_receiver),
             model=q(self.p("model.oct")),
@@ -1882,6 +2125,7 @@ class PlanBuilder:
             [total_d, direct_d],
             [group.receiver, self.sky_receiver, self.p("model.oct")],
             [rfluxmtx],
+            pipeline_groups=(2,),
         )
         command = """{dct} -of {total_d} {sky} > {total}
 {dct} -of {direct_d} {direct_sky} > {direct}""".format(
@@ -1901,6 +2145,7 @@ class PlanBuilder:
             [total, direct],
             [total_d, direct_d],
             [dctimestep],
+            pipeline_groups=(2,),
         )
         return total, direct
 
@@ -1927,14 +2172,15 @@ class PlanBuilder:
         nondiffuse = self.p("TDSdirect_nondiffuse_{}.mtx".format(prefix))
         command = """{rflux} -v -u- -ff -ab {ab} -ad {ad} -lw {lw} -c {rays} -n {nproc} \\
   {receiver} {sky_receiver} -i {real_octree} > {total_d}
-{rflux} -v -u- -ff -ab 0 -ad {ad} -lw {lw} -c {rays} -n {nproc} \\
+{rflux} -v -u- -ff -ab 0 -ad {ad} -lw {lw} -c {rays} -n {direct_workers} \\
   {receiver} {sky_receiver} -i {black_octree} > {direct_d}""".format(
             rflux=q(rfluxmtx),
             ab=ab,
             ad=ad,
             lw=lw,
             rays=rays,
-            nproc=self.nproc,
+            nproc=self.daylight_workers,
+            direct_workers=self.direct_workers,
             receiver=q(group.receiver),
             sky_receiver=q(self.sky_receiver),
             real_octree=q(real_octree),
@@ -1950,6 +2196,7 @@ class PlanBuilder:
             [total_d, direct_d],
             [group.receiver, self.sky_receiver, real_octree, black_octree],
             [rfluxmtx],
+            pipeline_groups=(2,),
         )
         command = """{rmtx} -ff {tall} . {total_d} > {tdtotal}
 {dct} -of {tdtotal} {sky} > {total}
@@ -1984,6 +2231,7 @@ class PlanBuilder:
             [total, nondiffuse],
             [tall, tdiff, total_d, direct_d],
             [rmtxop, dctimestep],
+            pipeline_groups=(1, 2, 2, 1, 1),
         )
         return total, nondiffuse
 
@@ -2027,6 +2275,7 @@ class PlanBuilder:
             [tall, tdiff],
             [group.xml],
             [bsdf2reinhart],
+            pipeline_groups=(2,),
         )
         self._bsdf_transfer_cache[key] = (tall, tdiff)
         return tall, tdiff
@@ -2433,6 +2682,8 @@ def print_inspection(
                     detail,
                 )
             )
+            if group.surface_names:
+                print("    surfaces = {}".format(" ".join(group.surface_names)))
     warnings = detection.warnings + decision.warnings
     if warnings:
         print("Warnings:")
@@ -2548,6 +2799,215 @@ def shell_invocation(shell: str, command: str) -> List[str]:
     return [shell, "-c", command]
 
 
+def native_environment(plan: Plan) -> Dict[str, str]:
+    """Keep PATH and Radiance library changes local to the subprocesses."""
+    env = os.environ.copy()
+    root = Path(plan.execution_dir)
+    home = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+    bins: List[str] = []
+    if plan.path_prepend:
+        # The paper cases also contain a Linux PATH suffix. Preserve Windows
+        # drive letters and allow native semicolon-separated search paths.
+        paths = plan.path_prepend.split(os.pathsep)
+        if os.name == "nt":
+            paths = [part.split(":/usr/", 1)[0] for part in paths]
+        for value in paths:
+            if value and not (os.name == "nt" and value.startswith("/")):
+                bins.append(str((root / value).resolve()))
+    bins.extend(str(p) for p in (home / "bin", home / "build" / "bin") if p.is_dir())
+    if getattr(sys, "frozen", False):
+        bins.insert(0, str(home / "bin"))
+    bins = list(dict.fromkeys(bins))
+    env["PATH"] = os.pathsep.join(bins + [env.get("PATH", "")])
+    libs = [str(Path(p).parent / "lib") for p in bins if (Path(p).parent / "lib").is_dir()]
+    if libs:
+        env["RAYPATH"] = os.pathsep.join(["."] + libs + [env.get("RAYPATH", ".")])
+    return env
+
+
+def daylight_key(step: Step, senders: Set[str]) -> Tuple:
+    """Only pool generated geometry senders with identical tracing commands."""
+    if (not step.step_id.startswith("daylight_") or len(step.inputs) != 3
+            or step.inputs[0] not in senders or len(step.outputs) != 2):
+        return ()
+    lines = step.command.replace("\\\n", " ").splitlines()
+    if len(lines) != 2:
+        return ()
+    sender, sky, scene = step.inputs
+    key = []
+    for command, dest in zip(lines, step.outputs):
+        tokens = shlex.split(command)
+        if (tokens[-6:] != [sender, sky, "-i", scene, ">", dest]
+                or Path(tokens[0]).stem.lower() != "rfluxmtx"
+                or "-ff" not in tokens):
+            return ()
+        key.append(tuple(tokens[:-6]))
+    return sky, scene, step.pipeline_groups, tuple(key)
+
+
+def split_daylight(path: Path, destinations: List[Path], bins: int) -> None:
+    """Check the complete stream before accepting independent RGB matrices."""
+    with path.open("rb") as src:
+        header = bytearray()
+        while True:
+            line = src.readline(65536)
+            if not line or len(header) + len(line) > 1048576:
+                raise SchedulerError("Invalid pooled daylight header")
+            header.extend(line)
+            if line in (b"\n", b"\r\n"):
+                break
+        def field(name):
+            values = [line[len(name):].strip() for line in header.splitlines()
+                      if line.startswith(name)]
+            if len(values) != 1:
+                raise SchedulerError("Missing or duplicate daylight matrix field")
+            return bytes(values[0])
+        rows = int(field(b"NROWS="))
+        cols = int(field(b"NCOLS="))
+        size = bins * cols * 3 * 4
+        if (rows != bins * len(destinations) or cols <= 0
+                or field(b"FORMAT=") != b"float" or field(b"NCOMP=") != b"3"
+                or path.stat().st_size - src.tell() != size * len(destinations)):
+            raise SchedulerError("Unexpected dimensions or size of pooled daylight matrix")
+        part_header = re.sub(rb"(?m)^NROWS=[^\r\n]+", b"NROWS=%d" % bins, header)
+        for dest in destinations:
+            with dest.open("wb") as part:
+                part.write(part_header)
+                left = size
+                while left:
+                    data = src.read(min(left, 1024 * 1024))
+                    if not data:
+                        raise SchedulerError("Short pooled daylight matrix")
+                    part.write(data)
+                    left -= len(data)
+
+
+def native_daylight_pool(batch: List[Step], key: Tuple, bins: int, cwd: str,
+                         env: Mapping[str, str], log) -> None:
+    """A separate rcontrib session per pass, with workers reused across senders."""
+    sky, scene, _, commands = key
+    directory = host_path(batch[0].outputs[0]).parent
+    with tempfile.TemporaryDirectory(prefix="pool-", dir=str(directory)) as tmp:
+        packed = [Path(tmp) / ("pass%d.dmx" % i) for i in range(2)]
+        extra = [arg for s in batch[1:] for arg in ("--also-sender", s.inputs[0])]
+        lines = [join_args(list(cmd) + extra + [batch[0].inputs[0], sky, "-i", scene])
+                 + " > " + q(str(target)) for cmd, target in zip(commands, packed)]
+        command = "\n".join(lines)
+        log.write("# Daylight pool: " + ", ".join(s.step_id for s in batch) + "\n")
+        log.write("$ " + command + "\n\n")
+        native_step(dataclasses.replace(batch[0], command=command), cwd, env, log)
+        # A failed second pass must not publish a new first pass.
+        for i, source in enumerate(packed):
+            split_daylight(source, [Path(tmp) / Path(s.outputs[i]).name for s in batch], bins)
+        for step in batch:
+            for output in step.outputs:
+                (Path(tmp) / Path(output).name).replace(host_path(output))
+
+
+def native_step(step: Step, cwd: str, env: Mapping[str, str], log) -> None:
+    if not step.pipeline_groups:
+        native_pipeline(step.command, cwd, env, log)
+        return
+    lines = [x for x in step.command.replace("\\\n", " ").splitlines() if x.strip()]
+    if sum(step.pipeline_groups) != len(lines) or any(n not in (1, 2) for n in step.pipeline_groups):
+        raise SchedulerError("Invalid independent pipelines in " + step.step_id)
+    offset = 0
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for width in step.pipeline_groups:
+            group = lines[offset:offset+width]
+            offset += width
+            if width == 1:
+                native_pipeline(group[0], cwd, env, log)
+                continue
+            # Child processes write to the same inherited log handle. Flush
+            # Python's buffered text only on the scheduler thread.
+            log.flush()
+            futures = [pool.submit(native_pipeline, line, cwd, env, log, False)
+                       for line in group]
+            for future in futures:
+                future.result()
+
+
+def native_pipeline(command: str, cwd: str, env: Mapping[str, str], log, flush=True) -> None:
+    """Execute the scheduler's redirects and binary pipelines without a shell."""
+    for line in command.replace("\\\n", " ").splitlines():
+        if not line.strip():
+            continue
+        stages: List[List[str]] = [[]]
+        with ExitStack() as files:
+            source = target = None
+            tokens = iter(shlex.split(line))
+            for token in tokens:
+                if token == "|":
+                    stages.append([])
+                elif token in ("<", ">"):
+                    path = next(tokens, "")
+                    if not path:
+                        raise SchedulerError("Missing redirection path")
+                    if token == "<":
+                        source = files.enter_context((Path(cwd) / path).open("rb"))
+                    else:
+                        target = files.enter_context((Path(cwd) / path).open("wb"))
+                else:
+                    stages[-1].append(token)
+            if any(not args for args in stages):
+                raise SchedulerError("Empty command in pipeline")
+            # The BSDF sun stage repeats each viewpoint for finite-disk sampling.
+            # Spool the rows in binary mode without an external awk dependency.
+            if stages[0][0] == "awk":
+                repeat = stages.pop(0)
+                if len(repeat) != 5 or not repeat[2].startswith("samples=") or not stages:
+                    raise SchedulerError("Unexpected viewpoint repetition command")
+                count = int(repeat[2].split("=")[1])
+                source = files.enter_context(tempfile.TemporaryFile())
+                with (Path(cwd) / repeat[4]).open("rb") as rows:
+                    for row in rows:
+                        source.write((row.rstrip(b"\r\n") + b"\n") * count)
+                source.seek(0)
+            processes = []
+            if flush:
+                log.flush()
+            try:
+                for i, args in enumerate(stages):
+                    if os.name == "nt" and Path(args[0]).stem.lower() == "rfluxmtx":
+                        # rfluxmtx embeds a quoted oconv command in the rcontrib
+                        # argument list. Keep the installation path out of it.
+                        for pos, arg in enumerate(args[1:], 1):
+                            path = Path(arg)
+                            if path.is_absolute() and path.drive.lower() == Path(cwd).drive.lower():
+                                args[pos] = os.path.relpath(path, cwd)
+                    # Leaf tools only need redirected standard handles, not
+                    # a new hidden console. Keep a console for scene commands
+                    # and tools that may in turn launch external programs.
+                    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    if os.name == "nt" and Path(args[0]).stem.lower() in {
+                        "gendaymtx", "rcrop", "rlam", "rcollate", "getinfo",
+                        "rmtxop", "dctimestep", "dcglare2", "bsdf2reinhart",
+                    }:
+                        flags = subprocess.DETACHED_PROCESS
+                    args[0] = shutil.which(args[0], path=env["PATH"]) or args[0]
+                    proc = subprocess.Popen(
+                        args, cwd=cwd, env=env, stdin=source, stderr=log,
+                        stdout=(target or log) if i == len(stages)-1 else subprocess.PIPE,
+                        creationflags=flags,
+                    )
+                    processes.append(proc)
+                    if source is not None:
+                        source.close()
+                    source = proc.stdout
+                for proc in reversed(processes):
+                    status = proc.wait()
+                    if status:
+                        raise SchedulerError("{} exited with status {}".format(proc.args[0], status))
+            finally:
+                for proc in processes:
+                    if proc.stdout:
+                        proc.stdout.close()
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait()
+
+
 def check_tools(settings: Settings, steps: Sequence[Step]) -> None:
     if settings.getbool("runtime", "skip_preflight", False):
         return
@@ -2626,17 +3086,38 @@ def run_plan(
     ensure_output_files(plan)
     shell = settings.get("runtime", "shell", "bash")
     resume = settings.getbool("runtime", "resume", True)
-    env = os.environ.copy()
+    native = os.name == "nt" or shell == "native"
+    env = native_environment(plan) if native else os.environ.copy()
+    if os.name == "nt" and plan.nview and any(
+        step.step_id in {"directlobecontrast", "specularcontrast"} for step in plan.steps
+    ):
+        print("Windows uses scene.nproc to limit matrix tracing, batch solar "
+              "sampling and built-in reflection tracing.")
     path_prepend = settings.get("runtime", "path_prepend", "")
     bash_shell = "bash" in Path(shell).name.lower()
-    if path_prepend and not bash_shell:
+    if path_prepend and not bash_shell and not native:
         env["PATH"] = path_prepend + os.pathsep + env.get("PATH", "")
     steps = selected_steps(plan.steps, from_step, until_step)
     check_external_inputs(plan, steps)
-    check_tools(settings, steps)
+    if native and not settings.getbool("runtime", "skip_preflight", False):
+        missing = sorted({tool for step in steps for tool in step.tools
+                          if tool != "awk" and not shutil.which(tool, path=env["PATH"])})
+        if missing:
+            raise SchedulerError("Missing native executables: " + ", ".join(missing))
+    elif not native:
+        check_tools(settings, steps)
     log_dir = host_path(plan.output_dir) / "logs"
     started = time.time()
+    pool_keys = {}
+    pooled = {}
+    if os.name == "nt" and settings.getbool("runtime", "daylight_pool", False):
+        senders = {g.receiver for g in plan.groups if g.receiver_content and g.mode == "geometry"}
+        pool_keys = {s.step_id: daylight_key(s, senders) for s in steps}
     for index, step in enumerate(steps, start=1):
+        if step.step_id in pooled:
+            print("[{:02d}/{}] DONE {} (pooled with {})".format(
+                index, len(steps), step.step_id, pooled[step.step_id]))
+            continue
         if resume and not force and step_is_current(step):
             print("[{:02d}/{}] SKIP {} (outputs are current)".format(index, len(steps), step.step_id))
             continue
@@ -2644,33 +3125,52 @@ def run_plan(
         log_path = log_dir / "{}.log".format(step.step_id)
         with log_path.open("w", encoding="utf-8") as log:
             log.write("# started {}\n".format(_dt.datetime.now().isoformat()))
-            log.write("$ {}\n\n".format(step.command))
+            key = pool_keys.get(step.step_id)
+            batch = [step]
+            if key:
+                # All generated senders exist before the run. Their only other
+                # inputs are the same sky file and already-built base octree.
+                for other in steps[index:]:
+                    if (pool_keys.get(other.step_id) == key
+                            and not (resume and not force and step_is_current(other))):
+                        batch.append(other)
+                        if len(batch) == 64:
+                            break
+            if len(batch) == 1:
+                log.write("$ {}\n\n".format(step.command))
             try:
-                runtime_command = step.command
-                if path_prepend and bash_shell:
-                    runtime_command = "export PATH={}:$PATH\n{}".format(
-                        q(path_prepend), runtime_command
+                if native:
+                    if len(batch) > 1:
+                        bins = 144 * settings.getint("radiance", "mf", 1)**2 + 1
+                        native_daylight_pool(batch, key, bins, plan.execution_dir, env, log)
+                        for other in batch[1:]:
+                            pooled[other.step_id] = step.step_id
+                            (log_dir / (other.step_id + ".log")).write_text(
+                                "Pooled with {}. See {}.log\n".format(step.step_id, step.step_id),
+                                encoding="utf-8")
+                    else:
+                        native_step(step, plan.execution_dir, env, log)
+                    return_code = 0
+                else:
+                    runtime_command = step.command
+                    if path_prepend and bash_shell:
+                        runtime_command = "export PATH={}:$PATH\n{}".format(
+                            q(path_prepend), runtime_command
+                        )
+                    process = subprocess.Popen(
+                        shell_invocation(shell, runtime_command),
+                        cwd=str(host_path(plan.execution_dir)), env=env,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, bufsize=1,
                     )
-                process = subprocess.Popen(
-                    shell_invocation(shell, runtime_command),
-                    cwd=str(host_path(plan.execution_dir)),
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                )
-            except OSError as exc:
-                raise SchedulerError(
-                    "Could not start step {} with shell {!r}: {}".format(
-                        step.step_id, shell, exc
-                    )
-                ) from exc
-            assert process.stdout is not None
-            for line in process.stdout:
-                sys.stdout.write(line)
-                log.write(line)
-            return_code = process.wait()
+                    assert process.stdout is not None
+                    for line in process.stdout:
+                        sys.stdout.write(line)
+                        log.write(line)
+                    return_code = process.wait()
+            except (OSError, SchedulerError, ValueError) as exc:
+                raise SchedulerError("Step {} failed: {} (see {})".format(
+                    step.step_id, exc, log_path)) from exc
             log.write("\n# return code {}\n".format(return_code))
         if return_code != 0:
             raise SchedulerError(
@@ -2692,7 +3192,7 @@ def run_plan(
 def write_example(path: Path) -> None:
     if path.exists():
         raise SchedulerError("Refusing to overwrite existing file: {}".format(path))
-    script_dir = Path(__file__).resolve().parent
+    script_dir = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
     candidates = [
         script_dir / "eigcm_scheduler_example.cfg",
         script_dir.parent / "share" / "eigcm" / "eigcm_scheduler_example.cfg",
@@ -2702,6 +3202,119 @@ def write_example(path: Path) -> None:
         raise SchedulerError("Bundled example configuration is missing: {}".format(template))
     shutil.copyfile(str(template), str(path))
     print("Created {}".format(path))
+
+
+def read_view_batch(path: Path) -> List[bytes]:
+    rows = []
+    for i, text in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        text = text.partition("#")[0].strip()
+        if not text:
+            continue
+        try:
+            values = [float(x) for x in text.split()]
+        except ValueError:
+            values = []
+        if (len(values) != 6 or not all(map(math.isfinite, values))
+                or not any(values[3:])):
+            raise SchedulerError("Invalid position or direction at {} line {}".format(path, i))
+        rows.append((" ".join(format(x, ".17g") for x in values) + "\n").encode("ascii"))
+    if not rows:
+        raise SchedulerError("Empty viewpoint batch: " + str(path))
+    return rows
+
+
+def trace_view_batch(proc, rows: List[bytes], bins: int, dest: Path) -> None:
+    # rcontrib's zero ray drains pending records and emits one zero row.
+    # Keep input bursts below the pipe buffer while reading large RGB rows.
+    width = 3 * bins * 4
+    with dest.open("wb") as out:
+        out.write(("#?RADIANCE\nNCOMP=3\nNROWS={}\nNCOLS={}\nBigEndian=0\n"
+                   "FORMAT=float\n\n").format(len(rows), bins).encode("ascii"))
+        for start in range(0, len(rows), 16):
+            part = rows[start:start+16]
+            proc.stdin.write(b"".join(part) + b"0 0 0 0 0 0\n")
+            proc.stdin.flush()
+            data = proc.stdout.read(width * (len(part) + 1))
+            if len(data) != width * (len(part) + 1) or any(data[-width:]):
+                raise SchedulerError("Invalid view worker response or missing end marker")
+            out.write(data[:-width])
+
+
+def run_view_pool(args) -> None:
+    """Retain two fixed-scene rcontrib sessions across successive .pts files."""
+    if os.name != "nt":
+        raise SchedulerError("view-pool is currently available on Windows only")
+    output = Path(args.out).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="view-", dir=str(output)) as tmp:
+        settings = Settings(args.config, args.overrides + ["scene.out=" + Path(tmp).as_posix()])
+        plan = build_plan(settings)
+        group = next((g for g in plan.groups if g.name == args.group), None)
+        if not group or not group.receiver_content or group.mode != "geometry":
+            raise SchedulerError("view-pool requires a generated geometry group. Available groups: " +
+                                 ", ".join(g.name for g in plan.groups if g.receiver_content
+                                           and g.mode == "geometry"))
+        view = next(s for s in plan.steps if s.step_id == "view_" + clean_id(group.name))
+        if not view.pipeline_groups:
+            raise SchedulerError("view-pool requires scene.nproc >= 2 and runtime.parallel_pairs=true")
+        prepare = [s for s in plan.steps if s.step_id.startswith("expand_")
+                   or s.step_id in ("octree_model", "octree_black")]
+        run_plan(settings, dataclasses.replace(plan, steps=prepare), force=True)
+        env = native_environment(plan)
+        bins = 144 * settings.getint("radiance", "mf", 1)**2 + 1
+        commands = view.command.replace("\\\n", " ").splitlines()
+        children = []
+        try:
+            for line in commands:
+                tokens = shlex.split(line)
+                if tokens[-4] != "<" or tokens[-2] != ">" or "-faf" not in tokens:
+                    raise SchedulerError("Unexpected view matrix command")
+                cmd = tokens[:-4]
+                j = cmd.index("-y")
+                cmd[j:j+2] = ["-h", "-x", "1"]
+                cmd[0] = shutil.which(cmd[0], path=env["PATH"]) or cmd[0]
+                children.append(subprocess.Popen(
+                    cmd, cwd=plan.execution_dir, env=env, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW))
+            if len(children) != 2:
+                raise SchedulerError("Expected a total and a direct view pass")
+            print("View pool started for {}. Supply one .pts path per line, EOF to stop.".format(
+                args.group), flush=True)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for index, name in enumerate(args.batch or sys.stdin, 1):
+                    if not name.strip():
+                        continue
+                    start = time.perf_counter()
+                    src = Path(name.strip())
+                    rows = read_view_batch(src)
+                    dest = output / ("{:04d}_".format(index) + src.stem)
+                    if dest.exists():
+                        raise SchedulerError("Output already exists: " + str(dest))
+                    staging = Path(tmp) / "batch"
+                    staging.mkdir()
+                    futures = [pool.submit(trace_view_batch, proc, rows, bins,
+                                           staging / Path(path).name)
+                               for proc, path in zip(children, view.outputs)]
+                    for future in futures:
+                        future.result()
+                    staging.rename(dest)
+                    print("BATCH {} rows={} seconds={:.6f} output={}".format(
+                        index, len(rows), time.perf_counter() - start, dest), flush=True)
+        finally:
+            for proc in children:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                proc.stdout.close()
+            for proc in children:
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        if any(p.returncode for p in children):
+            raise SchedulerError("View worker failed on shutdown")
 
 
 def make_parser() -> argparse.ArgumentParser:
@@ -2718,6 +3331,7 @@ def make_parser() -> argparse.ArgumentParser:
         ("inspect", "inspect materials and explain the selected workflow"),
         ("plan", "build the workflow without running Radiance"),
         ("run", "execute the selected workflow"),
+        ("view-pool", "Windows preview: stream .pts batches for one geometry group"),
     ):
         child = subparsers.add_parser(name, help=help_text)
         child.add_argument("config", help="EIGCM INI configuration")
@@ -2729,6 +3343,10 @@ def make_parser() -> argparse.ArgumentParser:
             metavar="SECTION.OPTION=VALUE",
             help="override one configuration value; may be repeated",
         )
+        if name == "view-pool":
+            child.add_argument("--group", required=True, help="generated geometry group name")
+            child.add_argument("--out", required=True, help="new batch output directory")
+            child.add_argument("--batch", action="append", help="a .pts input, repeat or use stdin")
         if name in {"inspect", "plan"}:
             child.add_argument("--json", action="store_true", help="print JSON")
         if name == "plan":
@@ -2749,6 +3367,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if args.action == "init":
             write_example(Path(args.output).resolve())
+            return 0
+        if args.action == "view-pool":
+            try:
+                run_view_pool(args)
+            except (OSError, ValueError) as exc:
+                raise SchedulerError(str(exc)) from exc
             return 0
         settings = Settings(args.config, args.overrides)
         detection = inspect_scene(settings)

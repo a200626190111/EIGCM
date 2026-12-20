@@ -21,6 +21,9 @@ static const char RCSid[] = "$Id$";
 
 #ifdef SPECULARCONTRIB_BUILTIN_RCONTRIB
 #include "specular_rcontrib_backend.h"
+#ifdef _WIN32
+#include "specular_windows.h"
+#endif
 #endif
 
 #include <algorithm>
@@ -2406,6 +2409,9 @@ DeduplicatedBuiltinRays deduplicate_builtin_rays(
     for (std::size_t i = 0; i < candidates.size(); ++i) {
         const Viewpoint &view = views[candidates[i].view_index];
         SpecularContribRay ray;
+#ifdef _WIN32
+        ray.sample_index = static_cast<unsigned int>(result.rays.size());
+#endif
         ray.origin = view.origin;
         ray.direction = candidates[i].direction;
         ray.target_modifier = candidates[i].local_modifier;
@@ -3842,6 +3848,10 @@ int main(int argc, char *argv[])
 #endif
     progname = fixargv0(argv[0]);
     try {
+#if defined(_WIN32) && defined(SPECULARCONTRIB_BUILTIN_RCONTRIB)
+        if (argc == 4 && std::string(argv[1]) == "--_specular-worker")
+            return run_specular_worker(argv[2], argv[3]);
+#endif
         Options options = parse_options(argc, argv);
         validate_options(options);
         const std::vector<Viewpoint> views = load_views(options.views_path);
@@ -4204,6 +4214,11 @@ int main(int argc, char *argv[])
             evaluate(active_suns);
         }
         cross.close();
+#if defined(_WIN32) && defined(SPECULARCONTRIB_BUILTIN_RCONTRIB)
+        if (!options.quiet && builtin_backend.backend)
+            std::fprintf(stderr, "specularcontrast: Windows reflection workers: %zu\n",
+                         builtin_backend.backend->peak_workers());
+#endif
         write_matrix(options, contrast, views.size(), suns.size(), argc, argv);
         write_mirror_illuminance_matrix(
             options, mirror_illuminance, views.size(), suns.size(),

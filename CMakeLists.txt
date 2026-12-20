@@ -192,7 +192,12 @@ if(MSVC OR _INTEL_WINDOWS)
   add_definitions(-D_CRT_SECURE_NO_DEPRECATE -D_CRT_NONSTDC_NO_DEPRECATE)
 endif()
 if(WIN32)
-  add_definitions(-DEZXML_NOMMAP -Dfseeko=fseek -Dstrcasecmp=_stricmp)
+  add_definitions(-DEZXML_NOMMAP)
+  # MinGW supplies the POSIX names in its CRT headers. Defining them before
+  # those headers can turn the strcasecmp wrapper into a recursive call.
+  if(NOT MINGW)
+    add_definitions(-Dfseeko=fseek -Dstrcasecmp=_stricmp)
+  endif()
 endif()
 
 add_subdirectory("src")

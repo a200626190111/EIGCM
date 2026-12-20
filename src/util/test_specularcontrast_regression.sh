@@ -88,6 +88,24 @@ PY
 "$binary" "${ideal_args[@]:0:${#ideal_args[@]}-1}" \
     --no-origin-reuse "$work/ideal.oct" > "$work/ideal_no_reuse.mtx"
 
+# Exercise more packets than workers, both full and partial final packets.
+# The two different sun intensities also catch target or output row swaps.
+for samples in 256 289; do
+    for workers in 1 3 8; do
+        prefix="$work/packet_${samples}_${workers}"
+        "$binary" -h -q -vf "$work/ideal_views.pts" -N "$work/ideal_normals.txt" \
+            -S "$work/ideal.rad" -M "$work/ideal.mod" --integrated-path-check \
+            --direct-specular-only -b 2 -t 0 -n "$workers" \
+            --sun-disk-samples "$samples" --mirror-illuminance-output "$prefix.ev" \
+            --cross-term-output "$prefix.cross" "$work/ideal.oct" > "$prefix.g"
+        if [[ "$workers" != 1 ]]; then
+            for suffix in g ev cross; do
+                cmp "$work/packet_${samples}_1.$suffix" "$prefix.$suffix"
+            done
+        fi
+    done
+done
+
 cat > "$work/ideal_expected.mtx" <<'EOF'
 2.177731402e+04 4.431302982e+03
 2.177731402e+04 4.431302982e+03

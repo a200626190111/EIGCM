@@ -2,9 +2,23 @@
 
 ## Supported environment
 
-EIGCM is supported on 64-bit Linux and Ubuntu under WSL2. Python 3.8 or newer
-is required for the scheduler. The scheduler itself uses only the Python
-standard library.
+Use the commands below for Linux or Ubuntu under WSL2. The scheduler uses
+the Python 3.8+ standard library. For native Windows x64, see the
+[portable preview](WINDOWS.md). To build it from source, use a short ASCII
+checkout path, Git, 64-bit Python, CMake 3.29 and PowerShell. From the root run
+
+```powershell
+python -m pip install ziglang==0.13.0 ninja pyinstaller==6.10.0
+.\tools\build_windows.ps1
+```
+
+The build script uses Zig's MinGW target and packages only the CLI tools
+required by the included workflows. The archive is written under the build
+directory. End users can unpack it without installing build tools.
+
+To bundle an existing Linux CLI build with the same four demo cases, run
+`python3 tools/package_linux.py build build/EIGCM-Linux-x64.tar.gz` from
+the source root. The Linux bundle uses the host Python standard library.
 
 ## Ubuntu dependencies
 

@@ -21,10 +21,6 @@ static const char	RCSid[] = "$Id$";
 #include  "ambient.h"
 #include  "random.h"
 
-#ifndef  RCO_BSDF_INSTRUMENT
-#define  RCO_BSDF_INSTRUMENT (getenv("RCO_BSDF_INSTRUMENT") != NULL)
-#endif
-
 #ifndef MINADIV
 #define MINADIV		7	/* minimum # divisions in each dimension */
 #endif

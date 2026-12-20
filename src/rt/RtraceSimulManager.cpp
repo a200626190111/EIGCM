@@ -9,7 +9,9 @@ static const char RCSid[] = "$Id$";
  *  Created by Greg Ward on 2/2/2023.
  */
 
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #include <ctype.h>
 #include "RtraceSimulManager.h"
 #include "source.h"
@@ -174,7 +176,11 @@ RadSimulManager::GetHeadStr(const char *key, bool inOK) const
 int
 RadSimulManager::GetNCores()
 {
+#ifdef _WIN32
+	return 1; // raypwin does not fork renderer state
+#else
 	return sysconf(_SC_NPROCESSORS_ONLN);
+#endif
 }
 
 // Set number of computation threads (0 => #cores)

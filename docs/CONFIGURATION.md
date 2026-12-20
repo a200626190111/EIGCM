@@ -16,7 +16,7 @@ eigcm run eigcm.cfg
 | Key | Description |
 | --- | --- |
 | `name` | Case identifier used in reports. |
-| `root` | Working directory used to execute Bash commands. |
+| `root` | Working directory for scene files and calculation processes. |
 | `out` | Output/cache directory. |
 | `views` | Six-column viewpoint file: origin followed by direction. |
 | `nview` | View count or `auto` to count non-comment rows. |
@@ -73,29 +73,54 @@ inspection when a material file contains unused definitions.
 
 | Key | Description |
 | --- | --- |
-| `enabled` | `auto`, `true`, or `false`; `auto` runs only when no explicit groups exist. |
-| `orientation_tolerance_deg` | Maximum normal difference within one group. |
+| `enabled` | `auto` groups remaining panes unless a group supplies a receiver file. Use `true` to force discovery or `false` for manual groups only. |
+| `orientation_tolerance_deg` | Maximum angle between inward normals, in degrees (default 1, range 0 < angle ≤ 45). |
+| `plane_tolerance` | Maximum perpendicular distance from each vertex to the other window's plane, in scene units (default 0.01, or 1 cm in a metre-based model). Zero permits only numerical roundoff. |
 | `minimum_area` | Ignore smaller transmitting polygons. |
 | `receiver_offset` | Shift generated glow polygons into the room. |
 | `interior_point` | Optional `x y z` known to be indoors. |
 | `material_include`, `material_exclude` | Restrict candidate fenestration materials. |
+| `surface_exclude` | Omit named polygons from automatic grouping only. The physical geometry stays in the scene. |
 | `open_scene` | Window-free geometry used for BSDF daylight matrices. |
 | `open_materials` | Materials for the BSDF open scene. |
 | `open_black_materials` | Black materials for the BSDF open scene. |
 
 The scheduler first uses `interior_point` to orient window normals. If it is
 blank, each window uses the nearest position in `scene.views`; the geometry
-center is the final fallback. Surfaces are grouped by optical material, BSDF
-file, and inward normal. A separate MF receiver is generated for every group.
+center is the final fallback. A group requires the same resolved material name
+and type. For BSDF and aBSDF, the XML file and the side facing indoors must
+also match. Use separate material definitions for different BSDF rotations.
+
+Every pair of inward normals in a group must satisfy `orientation_tolerance_deg`,
+including the two ends of a folded facade. The scheduler checks geometry
+before applying `receiver_offset` and groups windows in two steps.
+
+1. Join windows connected by full or partially overlapping edges in 3D.
+   Connected panes may exceed `plane_tolerance`. The edge check uses a
+   numerical tolerance of 0.000001 scene units for collinearity and requires
+   a shared length greater than that tolerance. Corner contact alone or
+   overlap in a projected view cannot establish a connection.
+2. Merge separate windows or chains only if every pair in the combined
+   group meets `plane_tolerance`. For each pair, all vertices of each window
+   must lie within the tolerance of the plane through the other window's
+   centroid. Separation along a common plane is unrestricted.
+
+Each group shares one MF receiver, an area-weighted reference normal and
+one daylight response. For folded facades this approximates the individual
+pane orientations. To preserve local differences, define separate
+[explicit window groups](#explicit-window-groups).
 
 ## `[runtime]`
 
 | Key | Description |
 | --- | --- |
-| `shell` | Shell used for pipeline execution; supported value is `bash`. |
+| `shell` | Linux defaults to `bash`. Set `native` for direct binary pipelines. Windows always uses the native runner, including with existing Bash case files. |
 | `resume` | Reuse outputs newer than all inputs. |
 | `skip_preflight` | Skip executable discovery checks. |
-| `path_prepend` | Colon-separated directories prepended to `PATH`. |
+| `path_prepend` | Extra tool directories, separated by `:` on Linux and `;` on Windows. The portable Windows package finds its own bin and lib directories. |
+| `daylight_pool` | Windows only. Reuse workers across compatible generated geometry groups for each daylight pass. Default false. Use `--force` when changing this setting. |
+| `parallel_pairs` | On Windows, run independent pairs of weather, matrix and BSDF commands concurrently when `scene.nproc` is at least 2. Defaults to true. View passes each receive half the worker limit rounded down. One worker handles direct daylight and the rest handle total daylight. Set false to run each pass with the full budget. Use `--force` after changing the setting. |
+| `reuse_xform` | Expand static xform file lists once for all octrees. Defaults to true on Windows and false on Linux. The expansion step tracks direct inputs and translated instances. Other scene files pass through unchanged. Use `--force` after toggling. |
 
 ## `[commands]`
 
@@ -127,6 +152,14 @@ map directly to the command documented in `CLI_REFERENCE.md`.
 
 ### `[specularcontrast]`
 
+On Linux from 0.3.5, the built-in reflection tracer dispatches up to 64
+independent targeted rays per worker request. Each ray has a separate
+source, reflection mask and RGB result. The worker limit comes from
+`scene.nproc` (`-n` on the command line). A single worker traces locally.
+The interprocess packet size is independent of the solar `block_size`
+and does not change the requested sampling density. Use `--force` to
+recompute cached results after an upgrade.
+
 `allowlist` optionally supplies a material list. Sampling keys are
 `sun_disk_samples`, `secondary_sun_disk_samples`, `rough_samples`,
 `rough_secondary_samples`, `reflection_level`, `max_specular_bounces`,
@@ -157,7 +190,46 @@ an occupancy schedule.
 
 ## Explicit window groups
 
-Automatic groups can be replaced or selectively overridden:
+### Select window polygons by name
+
+Run `python3 eigcm_scheduler.py inspect project.cfg` to see the polygon names.
+Copy the desired names into one group. For example, the
+[C2 mixed configuration](../cases/C2-tensortree-prism/eigcm_mixed.cfg)
+selects two south apertures and leaves the west window automatic.
+
+```ini
+[windowgroup:south]
+surfaces = f_405_0 f_406_0
+```
+
+The same selection works as a one-off command from the repository root.
+
+```bash
+python3 eigcm_scheduler.py inspect cases/C2-tensortree-prism/eigcm.cfg \
+  --set 'windowgroup:south.surfaces=f_405_0 f_406_0'
+```
+
+Use the same override with `plan` or `run`. The scheduler builds the MF
+receiver under `scene.out/receivers` when running and includes it in saved
+scripts. It infers geometry or BSDF mode and the XML from the material.
+BSDF open-scene settings are inherited from `[auto_window_groups]` unless
+overridden. BSDF groups still need a window-free scene.
+
+Names are case-sensitive and must uniquely identify transmitting polygons.
+Selected panes must share optical properties and pass the normal-angle check.
+Manual membership overrides the automatic distance and connectivity checks.
+The scheduler removes only selected polygons from discovery. If the
+remaining panes would use the selected name, their group gets a suffix.
+
+For explicit blinds, select the glazing polygons at the aperture. Leave
+the slats in the scene. If transmitting slats would be picked up as windows,
+use `surface_exclude` or `material_exclude` in `[auto_window_groups]`.
+If there is no aperture polygon, supply a receiver file as below.
+
+### Supply a receiver file
+
+Use either `surfaces` or `receiver` in each section. With a receiver file,
+set `[auto_window_groups]` to `enabled = true` to keep automatic groups.
 
 ```ini
 [windowgroup:south]
@@ -174,8 +246,8 @@ open_black_materials = ./materials_black.rad
 ```
 
 `mode` is `auto`, `geometry`, `bsdf`, or `precomputed`. A `precomputed` group
-also accepts `tds_total` and `tds_direct`. Explicit group names replace
-automatically generated groups with the same name.
+also accepts `tds_total` and `tds_direct`. A group with a receiver file replaces
+the entire automatic group with the same name.
 
 
 The optional `[dcglare2]` setting `cross_terms` defaults to `true`. Set it to `false` to reproduce the scalar-only assembly. The [CLI reference](CLI_REFERENCE.md#residual-luminance-at-explicit-source-directions) describes the directional files.

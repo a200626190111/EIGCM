@@ -16,10 +16,6 @@ static const char RCSid[] = "$Id: m_bsdf.c,v 2.77 2025/06/20 18:05:30 greg Exp $
 #include  "random.h"
 #include  "pmapmat.h"
 
-#ifndef  RCO_BSDF_INSTRUMENT
-#define  RCO_BSDF_INSTRUMENT (getenv("RCO_BSDF_INSTRUMENT") != NULL)
-#endif
-
 /*
  *	Arguments to this material include optional diffuse colors.
  *  String arguments include the BSDF and function files.

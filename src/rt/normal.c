@@ -28,10 +28,6 @@ static const char RCSid[] = "$Id$";
 #define  FRESNE(ci)	(exp(-5.85*(ci)) - 0.00202943064)
 #define  FRESTHRESH	0.017999	/* minimum specularity for approx. */
 
-#ifndef  RCO_TRANS_GAUSS_INSTRUMENT
-#define  RCO_TRANS_GAUSS_INSTRUMENT (getenv("RCO_TRANS_GAUSS_INSTRUMENT") != NULL)
-#endif
-
 
 /*
  *	This routine implements the isotropic Gaussian

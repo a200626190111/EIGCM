@@ -1,4 +1,8 @@
 #include "specular_rcontrib_backend.h"
+#ifdef _WIN32
+#include "specular_windows.h"
+#include "random.h"
+#endif
 
 #include "RcontribSimulManager.h"
 #include "func.h"
@@ -241,6 +245,14 @@ public:
         }
         manager_.SetFlag(RCcontrib, true);
         manager_.SetTargetOnlyOutput(true);
+#ifdef _WIN32
+        // Each Windows renderer is serial. The pool distributes targeted
+        // rays across independent renderers, including this process.
+        if (worker_count_ > 1)
+            pool_.reset(new SpecularWindowsPool(worker_count_, render_options,
+                                                specular_only, integrated_path_check));
+        worker_count_ = 1;
+#endif
         manager_.cdsF = &anonymous_data_share;
         manager_.outOp = RCOforce;
     }
@@ -253,10 +265,23 @@ public:
         path_reflection_modifiers.clear();
     }
 
+#ifdef _WIN32
+    std::size_t peak_workers() const { return pool_ ? pool_->size() : 1; }
+#endif
+
     void load_scene(const std::string &octree)
     {
+#ifdef _WIN32
+        if (pool_) pool_->load(octree);
+        const int sampling = rand_samp;
+        rand_samp = 0; // matching source frames in all scene copies
+#endif
         if (!manager_.LoadOctree(octree.c_str()))
             throw std::runtime_error("cannot load octree '" + octree + "'");
+#ifdef _WIN32
+        rand_samp = sampling;
+        if (sampling) initurand(0);
+#endif
         build_source_map();
     }
 
@@ -300,6 +325,23 @@ public:
             throw std::runtime_error(
                 "built-in rcontrib trace has no solar modifiers");
 
+#ifdef _WIN32
+        if (pool_) {
+            const std::vector<std::string> reflections(
+                path_reflection_modifiers.begin(), path_reflection_modifiers.end());
+            return pool_->trace(modifiers, reflections, rays,
+                [&](const std::vector<SpecularContribRay> &part) {
+                    return trace_local(modifiers, part);
+                });
+        }
+#endif
+        return trace_local(modifiers, rays);
+    }
+
+    std::vector<float> trace_local(
+        const std::vector<std::string> &modifiers,
+        const std::vector<SpecularContribRay> &rays)
+    {
         std::vector<int> target_sources(modifiers.size(), -1);
         for (std::size_t i = 0; i < modifiers.size(); ++i) {
             const std::map<std::string, int>::const_iterator found =
@@ -331,7 +373,16 @@ public:
         if (manager_.PrepOutput() < 0)
             throw std::runtime_error(
                 "cannot prepare built-in rcontrib output");
-        if (manager_.SetThreadCount(worker_count_) != worker_count_)
+        int workers = worker_count_;
+#ifndef _WIN32
+        using Manager = RcontribSimulManager;
+        const std::size_t capacity = Manager::MaxTargetRows;
+        const std::size_t packets = 1 + (rays.size()-1)/capacity;
+        workers = static_cast<int>(std::min<std::size_t>(workers, packets));
+        Manager::TargetRay packet[Manager::MaxTargetRows];
+        unsigned int pending = 0;
+#endif
+        if (manager_.SetThreadCount(workers) != workers)
             throw std::runtime_error(
                 "cannot start requested built-in rcontrib workers");
 
@@ -339,18 +390,40 @@ public:
             if (rays[i].target_modifier >= target_sources.size())
                 throw std::runtime_error(
                     "built-in ray has an invalid target solar modifier");
+            const int target = target_sources[rays[i].target_modifier];
+            const unsigned int orders = integrated_path_check_ ?
+                rays[i].reflection_orders : 0u;
+#ifdef _WIN32
             FVECT origin_direction[2];
+#else
+            Manager::TargetRay &row = packet[pending];
+            row.source = target;
+            row.orders = orders;
+            FVECT *origin_direction = row.originDirection;
+#endif
             for (int component = 0; component < 3; ++component) {
                 origin_direction[0][component] = static_cast<float>(
                     rays[i].origin[component]);
                 origin_direction[1][component] = static_cast<float>(
                     rays[i].direction[component]);
             }
-            if (manager_.ComputeRecordTarget(
-                    origin_direction,
-                    target_sources[rays[i].target_modifier],
-                    integrated_path_check_ ?
-                        rays[i].reflection_orders : 0u) != 1)
+#ifdef _WIN32
+            // Preserve the global unique-ray index when a block moves
+            // between workers. A source-specific seed separates batches.
+            samplendx = rays[i].sample_index;
+            srandom(rays[i].sample_index + 2654435761u *
+                    (1u + unsigned(target_sources[rays[i].target_modifier])));
+#else
+            if (workers > 1) {
+                if (++pending == capacity || i+1 == rays.size()) {
+                    if (!manager_.ComputeTargetRows(packet, pending))
+                        throw std::runtime_error("cannot dispatch specular ray batch");
+                    pending = 0;
+                }
+                continue;
+            }
+#endif
+            if (manager_.ComputeRecordTarget(origin_direction, target, orders) != 1)
                 throw std::runtime_error(
                     "built-in rcontrib failed to trace a targeted ray");
         }
@@ -410,6 +483,9 @@ private:
     bool integrated_path_check_;
     std::map<std::string, int> source_by_modifier_;
     RcontribSimulManager manager_;
+#ifdef _WIN32
+    std::unique_ptr<SpecularWindowsPool> pool_;
+#endif
 };
 
 SpecularRcontribBackend::SpecularRcontribBackend(
@@ -424,6 +500,13 @@ SpecularRcontribBackend::SpecularRcontribBackend(
 SpecularRcontribBackend::~SpecularRcontribBackend()
 {
 }
+
+#ifdef _WIN32
+std::size_t SpecularRcontribBackend::peak_workers() const
+{
+    return impl_->peak_workers();
+}
+#endif
 
 void SpecularRcontribBackend::load_scene(const std::string &octree)
 {
