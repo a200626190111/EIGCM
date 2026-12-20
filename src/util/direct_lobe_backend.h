@@ -21,6 +21,8 @@ struct DirectLobeSensor {
     std::array<double, 3> direction;
 };
 
+using SunOrigins = std::vector<std::vector<std::size_t> >;
+
 enum DirectLobeTraceMode {
     DLT_DIRECT_LOBE,
     DLT_STRAIGHT_SUN,
@@ -38,6 +40,9 @@ public:
     std::vector<float> trace(const std::vector<std::string> &modifiers,
                              const std::vector<DirectLobeRay> &rays,
                              DirectLobeTraceMode mode = DLT_DIRECT_LOBE);
+    void trace_shared_sun(const std::vector<std::string> &modifiers,
+        const std::vector<DirectLobeSensor> &sensors, const SunOrigins &origins,
+        int samples, int slot, int workers, float *flux, float *visible);
     std::vector<float> trace_sun_irradiance(
         const std::vector<std::string> &modifiers,
         const std::vector<DirectLobeSensor> &sensors, int samples,

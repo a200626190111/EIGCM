@@ -1,5 +1,5 @@
 // Windows has no fork-based Radiance manager. Use the original executable
-// for one contiguous range of sensor rows per process. Only the parent
+// for disjoint sensor rows or position/time cells. Only the parent
 // computes glare terms and writes the user's files.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -98,23 +98,33 @@ void start_children(Children &kids, HANDLE mapping, int count) {
 
 std::vector<float> trace_windows_sun(DirectLobeBackend &backend,
     const std::vector<std::string> &modifiers,
-    const std::vector<DirectLobeSensor> &sensors, int samples, int requested,
+    const std::vector<DirectLobeSensor> &sensors, const SunOrigins &origins,
+    int samples, int requested,
     bool quiet, int slot, uintptr_t shared, std::vector<float> *total,
     std::vector<float> &visible)
 {
     const size_t rows = sensors.size(), times = modifiers.size();
-    const int count = count_workers(rows, times, samples, requested);
+    const size_t channels = total ? 7 : 4;
+    if (!times || rows > SIZE_MAX / sizeof(float) / channels / times)
+        throw std::runtime_error("direct-sun output too large");
+    const bool share = !origins.empty();
+    const int count = share ? count_workers(origins.size()*times, 1, samples, requested)
+                            : count_workers(rows, times, samples, requested);
     if (slot < 0 || slot >= count || (slot != 0) != (shared != 0))
         throw std::runtime_error("invalid direct-sun worker assignment");
     if (!quiet && !slot)
         std::fprintf(stderr, "directlobecontrast: Windows batch workers: %d\n", count);
+    if (count == 1 && share) {
+        std::vector<float> flux(3*rows*times);
+        visible.resize(rows*times);
+        backend.trace_shared_sun(modifiers, sensors, origins, samples, 0, 1,
+                                 flux.data(), visible.data());
+        return flux;
+    }
     if (count == 1)
         return backend.trace_sun_irradiance(modifiers, sensors, samples, total, &visible);
 
-    // One shared array per output. Each process writes only its own rows.
-    const size_t channels = total ? 7 : 4;
-    if (!times || rows > SIZE_MAX / sizeof(float) / channels / times)
-        throw std::runtime_error("direct-sun output too large");
+    // Each process writes only its assigned cells.
     const size_t cells = times * rows;
     const uint64_t bytes = cells * channels * sizeof(float);
     Handle handle;
@@ -131,6 +141,14 @@ std::vector<float> trace_windows_sun(DirectLobeBackend &backend,
     Children kids;
     if (!slot)
         start_children(kids, handle.value, count);
+    if (share) {
+        backend.trace_shared_sun(modifiers, sensors, origins, samples, slot, count,
+                                 out.data, out.data + 3*cells);
+        if (slot) return {};
+        kids.wait();
+        visible.assign(out.data + 3*cells, out.data + 4*cells);
+        return std::vector<float>(out.data, out.data + 3*cells);
+    }
     const size_t begin = rows * slot / count, end = rows * (slot + 1) / count;
     const std::vector<DirectLobeSensor> part(sensors.begin()+begin, sensors.begin()+end);
     std::vector<float> local_total, local_visible;

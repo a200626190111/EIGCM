@@ -163,6 +163,7 @@ non-diffuse lobe contrast. Mirror paths and XML BSDF peaks are excluded.
 | `--lobe-sun-disk-pilot-resolution N` | Pilot width; zero traces the full grid. |
 | `--lobe-sun-disk-pilot-guard-angle D` | Complete neighboring solar positions. |
 | `--sun-mode batch|adaptive` | Direct-sun calculation route. |
+| `--no-share-sun` | Disable automatic batch disk sharing for directions at identical eye coordinates. |
 | `--sun-samples N` | Batch irradiance samples. |
 | `--view-batch-size N` | Viewpoints per lobe trace batch. |
 | `--sun-only`, `--lobe-only` | Restrict calculation to one component. |

@@ -13,6 +13,11 @@ static const char RCSid[] = "$Id$";
 #include "direct_lobe_backend.h"
 #ifdef _WIN32
 #include "direct_sun_windows.h"
+#else
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <exception>
 #endif
 #include "direct_lobe_proposals.h"
 #include "glarecross.h"
@@ -158,6 +163,8 @@ struct Options {
     bool probe_stream = false;
     bool probe_multiview = false;
     std::string octree;
+    bool share_sun = true;
+    SunOrigins shared_origins;
     bool include_sun = true;
     bool include_lobes = true;
     SunMode sun_mode = SUN_BATCH;
@@ -1126,6 +1133,71 @@ std::vector<double> evaluate_direct_sun(
     return contrast;
 }
 
+#ifndef _WIN32
+std::vector<float> trace_shared_posix(DirectLobeBackend &backend,
+    const std::vector<std::string> &modifiers,
+    const std::vector<DirectLobeSensor> &sensors, const SunOrigins &origins,
+    const Options &options, std::vector<float> &visible)
+{
+    const size_t tasks = origins.size()*modifiers.size();
+    const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    const int limit = cpus > 0 ? std::min<long>(options.nproc, cpus) : options.nproc;
+    const int count = static_cast<int>(std::min<double>(
+        std::min<size_t>(limit, tasks),
+        std::max(1., double(tasks)*options.sun_samples/250000.)));
+    const size_t cells = sensors.size()*modifiers.size();
+    if (cells > SIZE_MAX/(4*sizeof(float)))
+        throw std::runtime_error("shared sun output too large");
+    std::vector<float> flux(3*cells);
+    visible.resize(cells);
+    if (count == 1) {
+        backend.trace_shared_sun(modifiers, sensors, origins, options.sun_samples,
+                                 0, 1, flux.data(), visible.data());
+        return flux;
+    }
+    const size_t bytes = 4*cells*sizeof(float);
+    std::vector<pid_t> children;
+    children.reserve(count-1);
+    void *mapping = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                         MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (mapping == MAP_FAILED)
+        throw std::runtime_error("cannot map shared solar results");
+    float *out = static_cast<float *>(mapping);
+    auto compute = [&](int slot) {
+        backend.trace_shared_sun(modifiers, sensors, origins, options.sun_samples,
+                                 slot, count, out, out+3*cells);
+    };
+    bool failed = false;
+    for (int slot = 1; slot < count; ++slot) {
+        const pid_t child = fork();
+        if (child < 0) { failed = true; break; }
+        if (!child) {
+            try { compute(slot); } catch (...) { _exit(1); }
+            _exit(0);
+        }
+        children.push_back(child);
+    }
+    std::exception_ptr error;
+    if (!failed)
+        try { compute(0); } catch (...) { error = std::current_exception(); }
+    for (pid_t child : children) {
+        int status = 0;
+        pid_t result;
+        do { result = waitpid(child, &status, 0); } while (result < 0 && errno == EINTR);
+        if (result != child || !WIFEXITED(status) || WEXITSTATUS(status))
+            failed = true;
+    }
+    if (!failed && !error) {
+        std::copy_n(out, 3*cells, flux.begin());
+        std::copy_n(out+3*cells, cells, visible.begin());
+    }
+    munmap(mapping, bytes);
+    if (error) std::rethrow_exception(error);
+    if (failed) throw std::runtime_error("shared solar worker failed");
+    return flux;
+}
+#endif
+
 std::vector<double> evaluate_direct_sun_batch(
     DirectLobeBackend &backend, const std::vector<std::string> &modifiers,
     const std::vector<Sun> &suns, const std::vector<Viewpoint> &views,
@@ -1145,20 +1217,24 @@ std::vector<double> evaluate_direct_sun_batch(
             "directlobecontrast: batch direct-sun sampling, %lu sensors, "
             "%d samples per sensor\n",
             static_cast<unsigned long>(sensors.size()), options.sun_samples);
+    const SunOrigins &origins = options.shared_origins;
+    if (!origins.empty() && !options.quiet)
+        std::fprintf(stderr, "directlobecontrast: shared sun: %zu positions, %zu views\n",
+                     origins.size(), sensors.size());
     std::vector<float> total_irradiance;
     std::vector<float> visible_fraction;
 #ifdef _WIN32
     std::vector<float> irradiance = trace_windows_sun(
-        backend, modifiers, sensors, options.sun_samples, options.nproc,
+        backend, modifiers, sensors, origins, options.sun_samples, options.nproc,
         options.quiet, options.sun_worker, options.shared_result,
         total_irradiance_output ? &total_irradiance : nullptr, visible_fraction);
     if (options.sun_worker)
         return {};
 #else
-    std::vector<float> irradiance = backend.trace_sun_irradiance(
-        modifiers, sensors, options.sun_samples,
-        total_irradiance_output ? &total_irradiance : NULL,
-        &visible_fraction);
+    std::vector<float> irradiance = !origins.empty() ?
+        trace_shared_posix(backend, modifiers, sensors, origins, options, visible_fraction) :
+        backend.trace_sun_irradiance(modifiers, sensors, options.sun_samples,
+            total_irradiance_output ? &total_irradiance : NULL, &visible_fraction);
 #endif
     const std::size_t expected = 3*views.size()*suns.size();
     if (irradiance.size() != expected ||
@@ -2411,6 +2487,7 @@ void usage(FILE *stream, const char *program)
         "  --lobe-sun-disk-pilot-guard-angle degrees\n"
         "                             complete nearby solar positions (default 1)\n"
         "  --sun-mode mode            batch or adaptive (default batch)\n"
+        "  --no-share-sun             trace batch solar disks separately per view\n"
         "  --sun-samples n            batch irradiance samples (default 10000)\n"
         "  --view-batch-size n        lobe viewpoints per trace batch (default 1)\n"
         "  --sun-only                 calculate only directly visible sun\n"
@@ -2556,6 +2633,8 @@ Options parse_options(int argc, char **argv)
                 throw std::runtime_error(
                     "sun mode must be 'batch' or 'adaptive'");
         }
+        else if (argument == "--no-share-sun")
+            options.share_sun = false;
         else if (argument == "--sun-samples")
             options.sun_samples = parse_int(
                 require_value(index, argc, argv, argument),
@@ -2969,9 +3048,23 @@ int main(int argc, char **argv)
 
         DirectLobeBackend backend(options.nproc, options.accumulation,
                                   options.render_options);
-        backend.load_scene(options.octree, options.include_sun &&
-            options.sun_mode == SUN_BATCH &&
-            !options.probe_stream && !options.probe_multiview);
+        const bool batch = options.include_sun && options.sun_mode == SUN_BATCH &&
+            !options.probe_stream && !options.probe_multiview;
+        // Only physical disk samples are shared. Mirror-inclusive output
+        // still needs the full, per-sensor source integration.
+        if (batch && options.share_sun && options.sun_total_irradiance_output_path.empty()) {
+            std::map<Vec3, std::vector<size_t> > by_position;
+            for (size_t row = 0; row < views.size(); ++row)
+                by_position[views[row].origin].push_back(row);
+            if (by_position.size() < views.size())
+                for (const auto &entry : by_position)
+                    options.shared_origins.push_back(entry.second);
+        }
+#ifdef _WIN32
+        backend.load_scene(options.octree, batch);
+#else
+        backend.load_scene(options.octree, !options.shared_origins.empty());
+#endif
 #ifdef _WIN32
         if (options.sun_worker) {
             std::vector<float> total;

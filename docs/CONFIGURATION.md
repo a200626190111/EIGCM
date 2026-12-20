@@ -187,6 +187,28 @@ Override executable names or absolute paths for `oconv`, `gendaymtx`,
 `lobe_disk_pilot_resolution`, `lobe_disk_pilot_guard_angle`, and `extra_args`
 map directly to the command documented in `CLI_REFERENCE.md`.
 
+Batch solar sampling automatically shares disk rays across directions with
+exactly the same eye coordinates. For every physical sun and eye position,
+the solver traces a common set of rays and applies each view's positive
+cosine to each sample. Visibility, vertical illuminance, Guth position
+indices, glare contributions and residual overlap weights remain per view.
+Only the direct disk uses this optimization.
+
+Radiance normally offsets the eye by 0.0001 scene units along each view.
+When common samples show partial obstruction, the solver integrates the
+disk again at each affected view's offset. For fully visible or blocked
+disks it first tests up to 64 rim rays at each offset. Any disagreement
+triggers the same per-view calculation. This test can miss very small
+openings. Shared and independent sampling use different random streams,
+so small differences near an occlusion or glare threshold are possible.
+The sample count is per disk integration, excluding these additional checks.
+
+Single-direction positions in files with no repeated origins, adaptive
+solar disks and requests for total irradiance including virtual sources
+keep the original calculation. Set `extra_args = --no-share-sun` in
+`[directlobecontrast]` to reproduce the previous per-view workflow.
+Use `--force` when comparing modes or replacing the executable.
+
 ### `[specularcontrast]`
 
 On Linux from 0.3.5, the built-in reflection tracer dispatches up to 64

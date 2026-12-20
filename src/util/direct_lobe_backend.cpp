@@ -5,9 +5,7 @@
 #include "otspecial.h"
 #include "otypes.h"
 #include "ray.h"
-#ifdef _WIN32
 #include "random.h"
-#endif
 #include "rterror.h"
 #include "rtotypes.h"
 #include "source.h"
@@ -206,6 +204,59 @@ RdataShare *anonymous_data_share(const char *, RCOutputOp, size_t size)
     return new RdataShareMap(NULL, RDSread | RDSwrite | RDSextend, size);
 }
 
+// Radiance trace callbacks are process-global. Install this collector only
+// for the physical disk pass and restore all state before evaluating lobes.
+struct SharedSunState;
+SharedSunState *collector = nullptr;
+struct SharedSunState {
+    int target = -1;
+    bool hit = false;
+    double rgb[3];
+    decltype(::trace) saved_trace = ::trace;
+    decltype(samplendx) saved_index = samplendx;
+    int saved_direct = direct_specular_only;
+#ifdef _WIN32
+    unsigned long long saved_random = randstate();
+#else
+    unsigned short saved_random[3];
+#endif
+    SharedSunState() {
+#ifndef _WIN32
+        unsigned short start[3] = {};
+        std::memcpy(saved_random, seed48(start), sizeof(saved_random));
+#endif
+        direct_specular_only = 0;
+        collector = this;
+        ::trace = collect;
+    }
+    ~SharedSunState() {
+        ::trace = saved_trace;
+        collector = nullptr;
+        direct_specular_only = saved_direct;
+        samplendx = saved_index;
+#ifdef _WIN32
+        setrandstate(saved_random);
+#else
+        seed48(saved_random);
+#endif
+    }
+    static void collect(RAY *r) {
+        // Match the straight physical source partition of RctCall.
+        if (r->rsrc < 0 || r->rsrc != collector->target || r->ro != source[r->rsrc].so ||
+                r->rpath_redirect_count || r->rpath_diffuse_count)
+            return;
+        if (r->rcol[0]*r->rcoef[0] <= FTINY && r->rcol[1]*r->rcoef[1] <= FTINY &&
+                r->rcol[2]*r->rcoef[2] <= FTINY) return;
+        SCOLOR coeff;
+        raycontrib(coeff, r, PRIMARY);
+        if (!collector->hit)
+            std::fill_n(collector->rgb, 3, 0.);
+        for (int j = 0; j < 3; ++j)
+            collector->rgb[j] += coeff[j] * r->rcol[j];
+        collector->hit = true;
+    }
+};
+
 void set_rcontrib_defaults()
 {
     do_irrad = 0;
@@ -401,6 +452,124 @@ public:
         output->DoneRow();
         manager_.ClearModifiers();
         return values;
+    }
+
+    // Work units are (eye position, physical solar source), never view rows.
+    // The parent process supplies disjoint output cells to each worker.
+    void trace_shared_sun(const std::vector<std::string> &modifiers,
+        const std::vector<DirectLobeSensor> &sensors, const SunOrigins &origins,
+        int samples, int slot, int workers, float *flux, float *visible)
+    {
+        SharedSunState state;
+        const size_t times = modifiers.size();
+        std::vector<int> sources(times, -1);
+        for (size_t t = 0; t < times; ++t) {
+            const auto found = source_by_modifier_.find(modifiers[t]);
+            // Zero-radiance suns may be absent from the octree's source list.
+            if (found == source_by_modifier_.end()) continue;
+            const int sn = found->second;
+            if (sn < 0 || !(source[sn].sflags & SDISTANT))
+                throw std::runtime_error("ambiguous or non-distant solar source: " + modifiers[t]);
+            sources[t] = sn;
+        }
+        struct Sum { double rgb[3]; double hits; };
+        std::vector<Sum> sums;
+        for (size_t task = slot; task < origins.size()*times; task += workers) {
+            const size_t t = task % times;
+            const auto &rows = origins[task / times];
+            const int sn = sources[t];
+            if (sn < 0) continue;
+            // A disk crossing a view boundary still contributes to illuminance.
+            const SRCREC &sun = source[sn];
+            const double radius = std::sqrt(sun.ss2 / PI);
+            bool in_front = false;
+            for (size_t v : rows)
+                if (DOT(sensors[v].direction, sun.sloc) >= -radius) {
+                    in_front = true;
+                    break;
+                }
+            if (!in_front || (sun.sflags & SSKIP)) continue;
+            sums.assign(rows.size(), Sum{});
+            RAY eye = {}, shadow = {};
+            rayorigin(&eye, PRIMARY, nullptr, nullptr);
+            eye.rot = eye.rxt = 0.;
+            const auto &origin = sensors[rows.front()].origin;
+            const double eye_offset = 1.e-4; // RtraceSimulManager::rayirrad
+            for (int j = 0; j < 3; ++j) {
+                eye.rop[j] = eye.rorg[j] = static_cast<float>(origin[j]);
+                if (rows.size() == 1)
+                    eye.rop[j] += eye_offset*sensors[rows.front()].direction[j];
+            }
+
+            // Retain Radiance's source sampler, including its solar disk
+            // mapping. Start the same stream regardless of process count.
+            const unsigned seed = 2654435761u * (static_cast<unsigned>(sn) + 1u);
+            state.target = sn;
+            auto sample_disk = [&](size_t first, size_t last) {
+                srandom(seed);
+                samplendx = seed;
+                int hits = 0;
+                for (int sample = 0; sample < samples; ++sample) {
+                    ++samplendx;
+                    SRCINDEX si;
+                    inittargetsrcindex(&si, sn);
+                    if (!srcray(&shadow, &eye, &si)) continue;
+                    shadow.rtype = RSHADOW;
+                    shadow.crtype = PRIMARY | RSHADOW;
+                    state.hit = false;
+                    rayvalue(&shadow);
+                    if (!state.hit) continue;
+                    ++hits;
+                    for (size_t i = first; i < last; ++i) {
+                        const double cosine = DOT(sensors[rows[i]].direction, shadow.rdir);
+                        if (cosine <= FTINY) continue;
+                        const double weight = si.dom * cosine;
+                        for (int j = 0; j < 3; ++j)
+                            sums[i].rgb[j] += weight * state.rgb[j];
+                        sums[i].hits += 1.;
+                    }
+                }
+                return hits;
+            };
+            const int hits = sample_disk(0, rows.size());
+            // rayirrad offsets its integration point along the sensor normal.
+            // Test the shifted disk rim when the common eye sees all or none.
+            // If visibility changes, re-integrate using that view's offset.
+            FVECT u, v;
+            getperpendicular(u, sun.sloc, 0);
+            fcross(v, sun.sloc, u);
+            for (size_t i = 0; rows.size() > 1 && i < rows.size(); ++i) {
+                const auto &dir = sensors[rows[i]].direction;
+                if (DOT(dir, sun.sloc) < -radius) continue;
+                for (int j = 0; j < 3; ++j)
+                    eye.rop[j] = eye.rorg[j] + eye_offset*dir[j];
+                bool refine = hits > 0 && hits < samples;
+                const int probes = std::min(samples, 64);
+                for (int k = 0; !refine && k < probes; ++k) {
+                    rayorigin(&shadow, RSHADOW, &eye, nullptr);
+                    shadow.rsrc = sn;
+                    const double angle = 2.*PI*k/probes;
+                    const double a = radius*.999*std::cos(angle);
+                    const double b = radius*.999*std::sin(angle);
+                    for (int j = 0; j < 3; ++j)
+                        shadow.rdir[j] = sun.sloc[j] + a*u[j] + b*v[j];
+                    normalize(shadow.rdir);
+                    state.hit = false;
+                    rayvalue(&shadow);
+                    refine = state.hit != (hits != 0);
+                }
+                if (refine) {
+                    sums[i] = Sum{};
+                    sample_disk(i, i+1);
+                }
+            }
+            for (size_t i = 0; i < rows.size(); ++i) {
+                const size_t cell = rows[i]*times + t;
+                for (int j = 0; j < 3; ++j)
+                    flux[3*cell+j] = static_cast<float>(sums[i].rgb[j]/samples);
+                visible[cell] = static_cast<float>(sums[i].hits/samples);
+            }
+        }
     }
 
     std::vector<float> trace_sun_irradiance(
@@ -603,22 +772,16 @@ DirectLobeBackend::~DirectLobeBackend()
 
 void DirectLobeBackend::load_scene(const std::string &octree, bool batch_sun)
 {
-#ifdef _WIN32
     // marksources() constructs a tangent frame for each solar disk at load
     // time. All batch workers need the same frame, independent of wall time.
     const int saved_sampling = rand_samp;
     if (batch_sun)
         rand_samp = 0;
-#else
-    (void)batch_sun;
-#endif
     impl_->load_scene(octree);
-#ifdef _WIN32
     if (batch_sun && saved_sampling) {
         rand_samp = saved_sampling;
         initurand(0);  // keep the requested Monte Carlo jitter within the frame
     }
-#endif
 }
 
 void DirectLobeBackend::set_window_mirrors(
@@ -633,6 +796,13 @@ std::vector<float> DirectLobeBackend::trace(
     DirectLobeTraceMode mode)
 {
     return impl_->trace(modifiers, rays, mode);
+}
+
+void DirectLobeBackend::trace_shared_sun(const std::vector<std::string> &modifiers,
+        const std::vector<DirectLobeSensor> &sensors, const SunOrigins &origins,
+        int samples, int slot, int workers, float *flux, float *visible)
+{
+    impl_->trace_shared_sun(modifiers, sensors, origins, samples, slot, workers, flux, visible);
 }
 
 std::vector<float> DirectLobeBackend::trace_sun_irradiance(

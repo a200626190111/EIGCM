@@ -23,7 +23,7 @@ jobs:
       - name: Build EIGCM commands
         run: >-
           cmake --build build --parallel
-          --target gendaymtx dcglare2 bsdf2reinhart ttsuncontrast
+          --target gendaymtx oconv dcglare2 bsdf2reinhart ttsuncontrast
           specularcontrast directlobecontrast
 
       - name: Run scheduler tests
