@@ -640,9 +640,15 @@ double guth_position_index(const Vec3 &source_direction,
     if (norm(projected) < kEpsilon)
         return 16.0;
     projected = normalized(projected, "projected glare-source direction");
-    double tau = angle(projected, local_up);
+    // A symmetric source on the horizontal meridian can acquire a tiny
+    // signed vertical component when its direction moments are summed.
+    // The two empirical fits differ at the boundary. Use the horizontal
+    // value of the upper fit consistently, as for an exact zero.
+    const double vertical = dot(projected, local_up);
+    double tau = std::fabs(vertical) <= kEpsilon ? PI/2.0 :
+        angle(projected, local_up);
     double position;
-    if (dot(projected, local_up) >= 0.0) {
+    if (vertical >= -kEpsilon) {
         tau *= 180.0/PI;
         sigma *= 180.0/PI;
         position = std::exp(

@@ -70,6 +70,10 @@ class RoughGridTests(unittest.TestCase):
             self.assertAlmostEqual(g[0]/9.113496635e8, 1., places=5)
             self.assertGreater(g[0], g[3])
             self.assertGreater(g[2], g[5])
+            # Both symmetric peaks are exactly on the horizontal meridian.
+            # The same 45-degree Guth factor applies to both intensities.
+            for peak in (0, 2):
+                self.assertAlmostEqual(g[peak+3]/g[peak], 0.2379984781, places=7)
             self.assertEqual(g[1], 0.)
             self.assertAlmostEqual(ev[1], 12.12538275, places=4)
             self.assertEqual(g[6:], [0., 0., 0.])
