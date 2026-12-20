@@ -35,7 +35,11 @@ def package(build, archive, manifest):
             # Prefer the bundled gendaymtx and dcglare2 with time-window support.
             text = text.replace("path_prepend = ../../build/bin:/usr/local/bin", "path_prepend =")
             cfg.write_text(text, encoding="utf-8")
-        (dest / "README.txt").write_text("""EIGCM 0.3.10 | Linux x86-64
+        (dest / "README.txt").write_text("""EIGCM 0.3.11 | Linux x86-64
+
+Views at the same eye position can now share fine sampling grids for
+rough reflections. Each view retains its own visibility and solid-angle
+weights. Sampling settings are unchanged.
 
 Batch direct-sun calculations now share solar disk samples across views
 at the same eye position. Directions retain their own illuminance and

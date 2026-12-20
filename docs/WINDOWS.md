@@ -1,4 +1,4 @@
-# EIGCM 0.3.10 | Windows x64 preview
+# EIGCM 0.3.11 | Windows x64 preview
 
 Extract the entire archive into a writable folder such as D:\EIGCM.
 Keep eigcm.exe, _internal, bin, lib and cases together. No WSL, Bash,
@@ -27,6 +27,16 @@ files valid and use forward slashes inside configuration values. See
 docs/CONFIGURATION.md for automatic window groups and manual overrides.
 The scheduler accepts the same configuration on Linux. Embedded scene
 commands must be available on the target OS. The package includes xform.
+
+## Changes in 0.3.11
+
+Views at the same eye position can now share fine sampling grids for
+rough reflections. Each view retains its own visibility and solid-angle
+weights. With at least three workers, the total daylight pass can use
+the worker released when the direct pass finishes. The sample counts
+are unchanged. Parallel runs can still differ slightly. To restore the
+fixed worker split, use `--set runtime.daylight_rebalance=false`.
+Use `--force` for the first run after upgrading.
 
 ## Changes in 0.3.10
 
