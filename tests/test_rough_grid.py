@@ -82,6 +82,20 @@ class RoughGridTests(unittest.TestCase):
             # Check the built-in material discovery path with and without
             # sharing, then interleave a second origin and a grazing view.
             shared = sample("-b", "3", automatic=True)
+            # A 1R-only metal plate can use the terminal Gaussian branch
+            # filter even when 2R tracing is enabled. A nonparticipating
+            # trans material forces the general path for the same geometry.
+            opts = ("-b", "3", "-n", "2", "--max-specular-bounces", "2",
+                    "--rough-secondary-samples", "16")
+            filtered = sample(*opts, automatic=True)
+            self.assertGreater(max(filtered[0]), 0.)
+            self.assertGreater(max(filtered[1]), 0.)
+            (cwd / "extra.rad").write_text("void trans spare\n0\n0\n7 1 1 1 0 0 1 1\n")
+            (cwd / "scene.oct").write_bytes(run(
+                "oconv", "-f", "suns.rad", "plate.rad", "extra.rad").stdout)
+            self.assertEqual(filtered, sample(*opts, automatic=True))
+            (cwd / "scene.oct").write_bytes(run(
+                "oconv", "-f", "suns.rad", "plate.rad").stdout)
             self.assertEqual(shared, sample("-b", "1", automatic=True))
             self.assertEqual(shared, sample("-b", "3", "--no-origin-reuse",
                                             automatic=True))

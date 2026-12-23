@@ -61,7 +61,7 @@ With standard hourly DGP output you get two files side by side.
 
 The calculation writes `time_steps.txt` and `index.mod` alongside the
 matrices. Keep these files when resuming. The CSV is omitted for the
-glare autonomy and contrast index options. Use the matching 0.3.11
+glare autonomy and contrast index options. Use the matching 0.3.12
 `gendaymtx` and `dcglare2` tools with this scheduler.
 
 ## `[workflow]`
@@ -152,13 +152,33 @@ pane orientations. To preserve local differences, define separate
 | Key | Description |
 | --- | --- |
 | `shell` | Linux defaults to `bash`. Set `native` for direct binary pipelines. Windows always uses the native runner, including with existing Bash case files. |
-| `resume` | Reuse outputs newer than all inputs. |
+| `resume` | Reuse completed steps with matching commands and file metadata. Default true. |
 | `skip_preflight` | Skip executable discovery checks. |
 | `path_prepend` | Extra tool directories, separated by `:` on Linux and `;` on Windows. The portable Windows package finds its own bin and lib directories. |
-| `daylight_pool` | Windows only. Reuse workers across compatible generated geometry groups for each daylight pass. Default false. Use `--force` when changing this setting. |
-| `daylight_rebalance` | Native Windows only, default true. For parallel daylight passes with at least three workers, the total pass can use the freed slot once the direct pass exits. For example, 7 + 1 becomes 8 + 0. The per-record sample count stays fixed. Parallel sampling can vary across runs. Set false for the original fixed split. Use `--force` after changing this setting. |
-| `parallel_pairs` | On Windows, run independent pairs of weather, matrix and BSDF commands concurrently when `scene.nproc` is at least 2. Defaults to true. View passes each receive half the worker limit rounded down. One worker starts on direct daylight and the rest start on total daylight. Set false to run each pass with the full budget. Use `--force` after changing the setting. |
-| `reuse_xform` | Expand static xform file lists once for all octrees. Defaults to true on Windows and false on Linux. The expansion step tracks direct inputs and translated instances. Other scene files pass through unchanged. Use `--force` after toggling. |
+| `daylight_pool` | Windows only. Reuse workers across compatible generated geometry groups for each daylight pass. Default false. |
+| `daylight_rebalance` | Native Windows only, default true. For parallel daylight passes with at least three workers, the total pass can use the freed slot once the direct pass exits. For example, 7 + 1 becomes 8 + 0. The per-record sample count stays fixed. Parallel sampling can vary across runs. Set false for the original fixed split. |
+| `parallel_pairs` | On Windows, run independent pairs of weather, matrix and BSDF commands concurrently when `scene.nproc` is at least 2. Defaults to true. View passes each receive half the worker limit rounded down. One worker starts on direct daylight and the rest start on total daylight. Set false to run each pass with the full budget. |
+| `reuse_xform` | Expand static xform file lists once for all octrees. Defaults to true on Windows and false on Linux. The expansion step tracks direct inputs and translated instances. Other scene files pass through unchanged. |
+
+### Repeating a calculation
+
+Run `eigcm run` again in the same output directory. The first run with
+this scheduler rebuilds results that have no `.eigcm-cache` records.
+A successful step records its command, execution options, tool stamps,
+and input and output paths, sizes and modification times. Generating a
+plan cannot mark a calculation as complete. Failed steps run again.
+
+For example, changing only view directions normally preserves the
+daylight matrices. Changing `directlobecontrast.sun_samples` reruns the
+solar calculation and its dependents. Changing the daily window rebuilds
+weather-dependent results while keeping compatible view and daylight
+matrices. The scheduler also checks `EIGCM_DISK_VISIBILITY`.
+
+Start at the beginning after changing inputs. `--from` assumes that earlier
+outputs are ready. Use `--force` for independent timing runs, changes
+that preserve file sizes and timestamps, or changes to external files
+that are not listed as dependencies, such as custom Radiance functions.
+Use separate output directories for simultaneous runs.
 
 ## `[commands]`
 
@@ -210,6 +230,22 @@ keep the original calculation. Set `extra_args = --no-share-sun` in
 `[directlobecontrast]` to reproduce the previous per-view workflow.
 Use `--force` when comparing modes or replacing the executable.
 
+#### Experimental solar disk visibility check
+
+Set the environment variable `EIGCM_DISK_VISIBILITY=1` before running
+the scheduler. The default is off. Use `blocked` to skip
+only disks fully covered by opaque surfaces. This option applies only to
+shared, physical direct-sun batch sampling with co-located views.
+
+The check bounds the disk footprint and the sensor offsets on each
+polygon. Full opaque coverage gives zero direct sun. For a clear path
+or a single uniform neutral glass pane, the solver keeps the original
+disk samples, direction weights and Radiance shaders and skips the
+octree searches. Uncertain visibility uses normal ray tracing. Scenes
+with unsupported geometry or materials, including meshes, instances
+and BSDFs, use the original tracing path. The prototype scans polygons
+per active sun and eye position, which can be expensive in large scenes.
+
 ### `[specularcontrast]`
 
 For rough reflections, the solver reuses angular grid coordinates and
@@ -226,6 +262,21 @@ traces a direction on its first use. Each view keeps its own hemisphere
 test, cell selection and solid-angle weights. The log reports both the
 number of traced fine rays and the number of samples across views.
 Use `--no-origin-reuse` to disable ray and grid sharing for diagnostics.
+
+The built-in tracer can skip a redundant Gaussian reflection branch
+when the ray is restricted to one reflection. Radiance already evaluates
+the solar contribution by direct lighting at that surface. It rejects a
+stray Gaussian hit on the sun, and another reflection would exceed the
+allowed order. The direct solar sample and the rough-lobe grid remain
+unchanged. Ideal mirrors and rays permitting a second reflection keep
+their original treatment.
+
+This optimization requires integrated path checks, ordinary geometry
+with plastic, metal or glass materials, distant light sources and the
+standard direct-only settings. Other materials, including BSDFs, use the
+general path. On Linux only multi-process batches containing exclusively
+first-order rays qualify, so the filter cannot shift the random sequence
+of subsequent second-order calculations.
 
 On Linux from 0.3.5, the built-in reflection tracer dispatches up to 64
 independent targeted rays per worker request. Each ray has a separate

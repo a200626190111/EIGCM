@@ -69,6 +69,47 @@ class SharedSunTests(unittest.TestCase):
         other, _ = self.evaluate(rows[::-1], workers=2, samples=130000)
         self.assertEqual(first, other[::-1])
 
+    def test_disk_visibility_and_fallback(self):
+        from unittest.mock import patch
+
+        rows = ["0 0 0 1 0 0", "0 0 0 1 1 0", "0 0 0 0 1 0"]
+        materials = ("void plastic wall\n0\n0\n5 0.2 0.2 0.2 0 0\n"
+                     "void glass pane\n0\n0\n3 0.90 0.90 0.90\n")
+
+        def face(name, material, x, lo, hi):
+            return (f"{material} polygon {name}\n0\n0\n12 "
+                    f"{x} {lo} -1 {x} {lo} 1 {x} {hi} 1 {x} {hi} -1\n")
+
+        glass = face("window", "pane", 1, -1, 1)
+        scenes = [
+            (glass, b"trace=0 blocked=0 open=1 glass=1"),
+            (face("opaque", "wall", 2, -1, 1), b"blocked=1"),
+            (glass + face("left", "wall", 2, -1, 0), b"trace=1"),
+            # A narrow obstruction and a narrow opening away from the centre.
+            (glass + face("bar", "wall", 2, .002, .003), b"trace=1"),
+            (glass + face("left", "wall", 2, -1, .002) +
+             face("right", "wall", 2, .003, 1), b"trace=1"),
+            (glass + face("second", "pane", 2, -1, 1), b"trace=1"),
+            (glass + "wall sphere ball\n0\n0\n4 2 0 0 .001\n", None),
+        ]
+        for geometry, route in scenes:
+            with self.subTest(geometry=geometry):
+                (self.cwd / "edge.rad").write_text(materials + geometry)
+                (self.cwd / "scene.oct").write_bytes(self.tool(
+                    "oconv", "-f", "edge.rad", "sun.rad").stdout)
+                args = ("--cross-term-output", "samples.cross")
+                with patch.dict(os.environ, EIGCM_DISK_VISIBILITY="0"):
+                    original, _ = self.evaluate(rows, samples=4096, extra=args)
+                    cross = (self.cwd / "samples.cross").read_bytes()
+                with patch.dict(os.environ, EIGCM_DISK_VISIBILITY="1"):
+                    result, log = self.evaluate(rows, samples=4096, extra=args)
+                self.assertEqual(result, original)
+                self.assertEqual((self.cwd / "samples.cross").read_bytes(), cross)
+                if route:
+                    self.assertIn(route, log)
+                else:
+                    self.assertNotIn(b"disk visibility:", log)
+
     def test_legacy_modes(self):
         rows = ["0 -1 0 1 0 0", "0 -1 0 1 1 0"]
         for views, args in [(rows[:1], ()), (rows, ("--no-share-sun",)),

@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 
-VERSION = "0.3.11"
+VERSION = "0.3.12"
 
 MATERIAL_TYPES = {
     "plastic",
@@ -1803,7 +1803,7 @@ class PlanBuilder:
             "Generate sky matrices for daylight records in [{:02d}:{:02d}, {:02d}:{:02d})".format(
                 *divmod(self.window[0], 60), *divmod(self.window[1], 60)),
             command,
-            [sky, direct, suns, sunmods, index, self.time_index],
+            [sky, direct, suns, sunmods, index, self.time_index, sunsglow],
             [self.weather],
             [gendaymtx],
             pipeline_groups=(2,),
@@ -1973,7 +1973,7 @@ class PlanBuilder:
                 "Calculate total and coarse-direct vertical-eye-illuminance coefficients",
                 command,
                 [total_coeff, direct_coeff],
-                [self.p("model.oct"), self.p("model_black.oct"), self.views],
+                [self.p("model.oct"), self.p("model_black.oct"), self.views, self.sky_receiver],
                 [rfluxmtx],
             )
 
@@ -2794,6 +2794,16 @@ def print_plan(plan: Plan, show_commands: bool = True) -> None:
             print("  - {}".format(warning))
 
 
+def write_asset(path: Path, content: str, encoding: str = "utf-8") -> None:
+    """A plan or run must not touch an unchanged generated input."""
+    try:
+        if path.read_text(encoding=encoding) == content:
+            return
+    except (FileNotFoundError, UnicodeDecodeError):
+        pass
+    path.write_text(content, encoding=encoding)
+
+
 def ensure_output_files(plan: Plan) -> None:
     out = host_path(plan.output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -2805,9 +2815,7 @@ def ensure_output_files(plan: Plan) -> None:
     )
     (out / "eigcm_plan.sh").write_text(render_shell_script(plan), encoding="utf-8")
     if plan.detection.specular_materials:
-        (out / "detected_specular.mod").write_text(
-            "\n".join(plan.detection.specular_materials) + "\n", encoding="utf-8"
-        )
+        write_asset(out / "detected_specular.mod", "\n".join(plan.detection.specular_materials) + "\n")
 
 
 def write_generated_assets(plan: Plan) -> None:
@@ -2816,22 +2824,81 @@ def write_generated_assets(plan: Plan) -> None:
             continue
         destination = host_path(group.receiver)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(group.receiver_content, encoding="ascii")
+        write_asset(destination, group.receiver_content, encoding="ascii")
 
 
-def step_is_current(step: Step) -> bool:
-    if not step.outputs:
-        return False
-    outputs = [host_path(path) for path in step.outputs]
-    if not all(path.exists() and path.stat().st_size > 0 for path in outputs):
-        return False
-    inputs = [host_path(path) for path in step.inputs]
-    existing_inputs = [path for path in inputs if path.exists()]
-    if not existing_inputs:
-        return True
-    newest_input = max(path.stat().st_mtime for path in existing_inputs)
-    oldest_output = min(path.stat().st_mtime for path in outputs)
-    return oldest_output >= newest_input
+def file_stamp(value: str) -> Tuple[str, int, int]:
+    """Keep the cost independent of matrix size."""
+    try:
+        stat = host_path(value).stat()
+    except FileNotFoundError:
+        return value, -1, -1
+    return value, stat.st_size, stat.st_mtime_ns
+
+
+class StepCache:
+    """Only a successful run can create a matching record, never a plan."""
+    def __init__(self, plan: Plan, env: Mapping[str, str], shell: str, pool: bool, rebalance: bool):
+        self.directory = host_path(plan.output_dir) / ".eigcm-cache"
+        self.directory.mkdir(exist_ok=True)
+        self.context = (VERSION, plan.execution_dir, shell, env.get("RAYPATH"))
+        self.daylight = (pool, rebalance)
+        self.disk_mode = env.get("EIGCM_DISK_VISIBILITY")
+        self.scene = sorted(set(plan.detection.files_scanned)
+                            | {item.path for item in plan.detection.bsdf_files})
+        self.path = env.get("PATH", "")
+        if "bash" in Path(shell).name.lower() and plan.path_prepend:
+            self.path = plan.path_prepend + os.pathsep + self.path
+        self.tools = {}
+
+    def signature(self, step: Step) -> str:
+        # Track the actual command, not the whole config. A new view does
+        # not change the daylight matrix, and a new time window needs no V.
+        inputs = list(step.inputs)
+        if any(name.endswith(".oct") for name in step.outputs):
+            inputs.extend(self.scene)  # Includes nested scene files and BSDF XML.
+        tools = list(step.tools)
+        if any(Path(t).stem.lower() == "rfluxmtx" for t in tools):
+            tools.append("rcontrib")
+        for tool in tools:
+            if tool not in self.tools:
+                self.tools[tool] = file_stamp(shutil.which(tool, path=self.path) or tool)
+        recipe = (self.context, step.command, step.pipeline_groups,
+                  self.daylight if step.step_id.startswith("daylight_") else None,
+                  self.disk_mode if step.step_id == "directlobecontrast" else None,
+                  [self.tools[t] for t in tools], [file_stamp(p) for p in inputs])
+        return hashlib.sha256(json.dumps(recipe).encode()).hexdigest()
+
+    def record(self, step: Step) -> Path:
+        return self.directory / (step.step_id + ".json")
+
+    def current(self, step: Step) -> bool:
+        try:
+            saved = self.record(step).read_text(encoding="ascii")
+        except (FileNotFoundError, UnicodeDecodeError):
+            return False
+        return bool(step.outputs) and saved == self.entry(step, self.signature(step))
+
+    @staticmethod
+    def entry(step: Step, signature: str) -> str:
+        return json.dumps([signature, [file_stamp(p) for p in step.outputs]])
+
+    def begin(self, batch: Sequence[Step]) -> Dict[str, str]:
+        # Even a forced retry can leave a nonempty but truncated matrix.
+        for step in batch:
+            self.record(step).unlink(missing_ok=True)
+        return {s.step_id: self.signature(s) for s in batch}
+
+    def finish(self, batch: Sequence[Step], signatures: Mapping[str, str]) -> None:
+        for step in batch:
+            missing = [p for p in step.outputs if file_stamp(p)[1] <= 0]
+            if missing:
+                raise SchedulerError("Step {} completed but did not create: {}".format(
+                    step.step_id, ", ".join(missing)))
+        for step in batch:
+            # An interrupted write cannot match the complete JSON string.
+            entry = self.entry(step, signatures[step.step_id])
+            self.record(step).write_text(entry, encoding="ascii")
 
 
 def shell_invocation(shell: str, command: str) -> List[str]:
@@ -3176,13 +3243,13 @@ def run_plan(
         env["PATH"] = path_prepend + os.pathsep + env.get("PATH", "")
     steps = selected_steps(plan.steps, from_step, until_step)
     check_external_inputs(plan, steps)
-    # File timestamps alone cannot detect a changed [time] override.
+    refresh_weather = False
     if any(s.step_id == "weather" for s in plan.steps):
         clock = host_path(plan.output_dir) / "time_steps.txt"
         if not matching_time_index(clock, daily_window(settings)):
             if not any(s.step_id == "weather" for s in steps):
                 raise SchedulerError("Missing or changed daily window. Run from the weather step first.")
-            force = True
+            refresh_weather = True
     if native and not settings.getbool("runtime", "skip_preflight", False):
         missing = sorted({tool for step in steps for tool in step.tools
                           if tool != "awk" and not shutil.which(tool, path=env["PATH"])})
@@ -3195,7 +3262,15 @@ def run_plan(
     pool_keys = {}
     pooled = {}
     rebalance = os.name == "nt" and settings.getbool("runtime", "daylight_rebalance", True)
-    if os.name == "nt" and settings.getbool("runtime", "daylight_pool", False):
+    pool = os.name == "nt" and settings.getbool("runtime", "daylight_pool", False)
+    cache = StepCache(plan, env, "native" if native else shell, pool, rebalance)
+
+    def reusable(step: Step) -> bool:
+        if force or not resume or (refresh_weather and step.step_id == "weather"):
+            return False
+        return cache.current(step)
+
+    if pool:
         senders = {g.receiver for g in plan.groups if g.receiver_content and g.mode == "geometry"}
         pool_keys = {s.step_id: daylight_key(s, senders) for s in steps}
     for index, step in enumerate(steps, start=1):
@@ -3203,7 +3278,7 @@ def run_plan(
             print("[{:02d}/{}] DONE {} (pooled with {})".format(
                 index, len(steps), step.step_id, pooled[step.step_id]))
             continue
-        if resume and not force and step_is_current(step):
+        if reusable(step):
             print("[{:02d}/{}] SKIP {} (outputs are current)".format(index, len(steps), step.step_id))
             continue
         print("[{:02d}/{}] RUN  {}: {}".format(index, len(steps), step.step_id, step.description))
@@ -3217,10 +3292,11 @@ def run_plan(
                 # inputs are the same sky file and already-built base octree.
                 for other in steps[index:]:
                     if (pool_keys.get(other.step_id) == key
-                            and not (resume and not force and step_is_current(other))):
+                            and not reusable(other)):
                         batch.append(other)
                         if len(batch) == 64:
                             break
+            signatures = cache.begin(batch)
             if len(batch) == 1:
                 log.write("$ {}\n\n".format(step.command))
             try:
@@ -3263,13 +3339,7 @@ def run_plan(
                     step.step_id, return_code, log_path
                 )
             )
-        missing = [
-            path for path in step.outputs if not host_path(path).exists() or host_path(path).stat().st_size == 0
-        ]
-        if missing:
-            raise SchedulerError(
-                "Step {} completed but did not create: {}".format(step.step_id, ", ".join(missing))
-            )
+        cache.finish(batch, signatures)
     elapsed = time.time() - started
     print("Completed {} selected steps in {:.1f} s".format(len(steps), elapsed))
 

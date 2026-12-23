@@ -1,6 +1,7 @@
 #include "direct_lobe_backend.h"
 
 #include "RcontribSimulManager.h"
+#include "face.h"
 #include "func.h"
 #include "otspecial.h"
 #include "otypes.h"
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -257,6 +259,161 @@ struct SharedSunState {
     }
 };
 
+// Experimental acceleration for the physical disk only. Classify the
+// entire ray bundle, including the small offsets used for the rim checks.
+// A finite set of probe directions cannot exclude a narrow slit or mullion.
+struct DiskVisibility {
+    enum Route { Trace, Blocked, Open, Glass };
+    struct Surface {
+        FACE *face;
+        OBJREC *polygon;
+        bool glass;
+        FVECT center;
+        double radius;
+        double warp;
+    };
+    std::vector<Surface> faces;
+    bool enabled = false;
+    bool blocked_only = false;
+
+    DiskVisibility() {
+        const char *mode = std::getenv("EIGCM_DISK_VISIBILITY");
+        if (!mode || (std::strcmp(mode,"1") && std::strcmp(mode,"blocked")))
+            return;
+        blocked_only = !std::strcmp(mode,"blocked");
+        if (!backvis || !directvis || do_irrad || NCSAMP != 3 ||
+                dstrsrc < 0. || dstrsrc > 1. ||
+                cextinction[0] || cextinction[1] || cextinction[2])
+            return;
+        for (OBJECT i = 0; i < nobjects; ++i) {
+            OBJREC *obj = objptr(i);
+            if (ismodifier(obj->otype) || obj->otype == OBJ_SOURCE) continue;
+            if (obj->otype != OBJ_FACE || obj->omod == OVOID) return;
+            OBJREC *mat = objptr(obj->omod);
+            if (mat->otype == MOD_ALIAS && !mat->oargs.nsargs && mat->omod != OVOID)
+                mat = objptr(mat->omod);
+            if (!mat || mat->omod != OVOID) return;
+            if (mat->otype == MAT_GLASS) {
+                const auto &a = mat->oargs;
+                if (a.nfargs != 3 || a.farg[0] < .01 || a.farg[0] > 1. ||
+                        a.farg[0] != a.farg[1] || a.farg[0] != a.farg[2]) return;
+            } else if (mat->otype != MAT_PLASTIC && mat->otype != MAT_METAL)
+                return;
+            FACE *f = getface(obj);
+            if (!(f->area > 0.)) return;
+            Surface s = {f, obj, mat->otype == MAT_GLASS, {}, 0., 0.};
+            for (int k = 0; k < f->nv; ++k) {
+                const auto p = VERTEX(f,k);
+                // inface() drops the dominant axis. Bound both the raw
+                // vertices and their projection onto the intersection plane.
+                s.warp = std::max(s.warp, std::fabs(
+                    (DOT(p,f->norm)-f->offset)/f->norm[f->ax]));
+                for (int j = 0; j < 3; ++j) s.center[j] += p[j]/f->nv;
+            }
+            for (int k = 0; k < f->nv; ++k)
+                s.radius = std::max(s.radius, std::sqrt(dist2(s.center, VERTEX(f,k))));
+            s.radius += s.warp;
+            faces.push_back(s);
+        }
+        enabled = true;
+    }
+
+    // Use the same two coordinates as inface(). Bound the whole footprint
+    // by a circle and reject uncertainty at ANY polygon edge, including
+    // interior cutouts and edges wholly inside the solar image.
+    static bool touches_edge(FACE *f, const FVECT p, double margin) {
+        const int x = (f->ax+1)%3, y = (x+1)%3;
+        const auto *a = VERTEX(f,f->nv-1);
+        for (int i = 0; i < f->nv; ++i) {
+            const auto *b = VERTEX(f,i);
+            const double dx = b[x]-a[x], dy = b[y]-a[y];
+            const double u = p[x]-a[x], v = p[y]-a[y];
+            const double len2 = dx*dx + dy*dy;
+            const double t = len2 > 0. ?
+                std::max(0., std::min(1., (u*dx+v*dy)/len2)) : 0.;
+            if ((u-t*dx)*(u-t*dx)+(v-t*dy)*(v-t*dy) <= margin*margin)
+                return true;
+            a = b;
+        }
+        return false;
+    }
+
+    Route classify(const SRCREC &sun, const FVECT eye, double eye_offset,
+                   const Surface *&pane) const {
+        if (!enabled || (sun.sflags & (SVIRTUAL|SSPOT|SFLAT)) ||
+                sun.so->otype != OBJ_SOURCE || sun.so->omod == OVOID ||
+                !(sun.ss2 > 0. && sun.ss2 < .001)) return Trace;
+        const OBJREC *m = objptr(sun.so->omod);
+        if (m->otype != MAT_LIGHT || m->omod != OVOID || m->oargs.nfargs != 3 ||
+                m->oargs.farg[0] < 1. || m->oargs.farg[1] < 1. ||
+                m->oargs.farg[2] < 1.) return Trace;
+        const auto d = sun.sloc;
+        // The untrimmed sampling square has half-width sqrt(ss2)/2.
+        // Its corners are sqrt(pi/2) radii from the axis. The circular
+        // mapping stays within one radius. Also cover the shifted rim.
+        const double delta = 1.30*std::sqrt(sun.ss2/PI) + FTINY;
+        const double shift = eye_offset + FTINY, guard = 2.*std::sqrt(FTINY);
+        bool uncertain = false;
+        for (const Surface &s : faces) {
+            FVECT rel;
+            VSUB(rel,s.center,eye);
+            const double along = DOT(rel,d);
+            if (along < -s.radius-shift-guard) continue;
+            const double reach = std::sqrt(DOT(rel,rel)) + s.radius + shift + guard;
+            const double wide = s.radius + shift + guard + delta*reach;
+            if (DOT(rel,rel)-along*along > wide*wide) continue;
+            FACE *f = s.face;
+            const double den = DOT(d,f->norm), h = f->offset-DOT(eye,f->norm);
+            if (std::fabs(h) > shift + reach*(std::fabs(den)+delta)) continue;
+            if (std::fabs(den) <= delta+FTINY || std::fabs(h) < shift+2*FTINY) {
+                uncertain = true;
+                continue;
+            }
+            const double t = h/den;
+            if (t <= 0.) continue;
+            FVECT p;
+            VSUM(p,eye,d,t);
+            // Projecting a displaced ray onto the plane amplifies the
+            // displacement at depth t by at most 1 / min(|n dot ray|).
+            const double margin = guard + (shift + delta*t)/(std::fabs(den)-delta);
+            if (touches_edge(f,p,margin)) {
+                uncertain = true;
+                continue;
+            }
+            if (!inface(p,f)) continue;
+            if (s.warp > 2*FTINY) {
+                uncertain = true;
+                continue;
+            }
+            // Every supported surface either blocks or transmits straight
+            // through. A full opaque cover therefore suffices at any depth.
+            if (!s.glass) return Blocked;
+            if (pane || std::fabs(den) < .05) uncertain = true;
+            pane = &s;
+        }
+        return (uncertain || blocked_only) ? Trace : (pane ? Glass : Open);
+    }
+
+    // Reuse the actual Radiance shaders and collector. Only the two
+    // octree traversals (eye to pane and pane to sun) are bypassed.
+    static void distant(RAY *r) {
+        if (sourcehit(r)) {
+            rayshade(r, r->ro->omod);
+            SharedSunState::collect(r);
+        }
+    }
+
+    static void through_glass(RAY &r, const Surface &pane) {
+        r.ro = pane.polygon;
+        VCOPY(r.ron,pane.face->norm);
+        r.rod = -DOT(r.rdir,r.ron);
+        r.rot = (DOT(r.rorg,r.ron)-pane.face->offset)/r.rod;
+        VSUM(r.rop,r.rorg,r.rdir,r.rot);
+        r.revf = distant;
+        raycont(&r);
+    }
+};
+
 void set_rcontrib_defaults()
 {
     do_irrad = 0;
@@ -461,6 +618,8 @@ public:
         int samples, int slot, int workers, float *flux, float *visible)
     {
         SharedSunState state;
+        DiskVisibility disk;
+        unsigned counts[4] = {};
         const size_t times = modifiers.size();
         std::vector<int> sources(times, -1);
         for (size_t t = 0; t < times; ++t) {
@@ -501,8 +660,18 @@ public:
                     eye.rop[j] += eye_offset*sensors[rows.front()].direction[j];
             }
 
-            // Retain Radiance's source sampler, including its solar disk
-            // mapping. Start the same stream regardless of process count.
+            const DiskVisibility::Surface *pane = nullptr;
+            const auto route = disk.classify(sun, eye.rorg, eye_offset, pane);
+            ++counts[route];
+            if (route == DiskVisibility::Blocked) {
+                for (size_t v : rows) {
+                    const size_t cell = v*times + t;
+                    std::fill_n(flux+3*cell, 3, 0.f);
+                    visible[cell] = 0.f;
+                }
+                continue;
+            }
+            // Retain Radiance's source sampler and per-source random stream.
             const unsigned seed = 2654435761u * (static_cast<unsigned>(sn) + 1u);
             state.target = sn;
             auto sample_disk = [&](size_t first, size_t last) {
@@ -517,7 +686,12 @@ public:
                     shadow.rtype = RSHADOW;
                     shadow.crtype = PRIMARY | RSHADOW;
                     state.hit = false;
-                    rayvalue(&shadow);
+                    if (route == DiskVisibility::Glass)
+                        DiskVisibility::through_glass(shadow,*pane);
+                    else if (route == DiskVisibility::Open)
+                        DiskVisibility::distant(&shadow);
+                    else
+                        rayvalue(&shadow);
                     if (!state.hit) continue;
                     ++hits;
                     for (size_t i = first; i < last; ++i) {
@@ -570,6 +744,9 @@ public:
                 visible[cell] = static_cast<float>(sums[i].hits/samples);
             }
         }
+        if (disk.enabled && workers == 1)
+            std::fprintf(stderr, "disk visibility: trace=%u blocked=%u open=%u glass=%u\n",
+                counts[0], counts[1], counts[2], counts[3]);
     }
 
     std::vector<float> trace_sun_irradiance(

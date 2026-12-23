@@ -10,8 +10,13 @@ with the cross term evaluated at the retained source directions.
 
 This repository is a Radiance 6.1 source tree with the EIGCM utilities,
 automatic scheduler, and the four validation cases used in the accompanying
-manuscript. Experimental command-line routes have been removed from this
-release; the exposed options correspond to the validated workflow.
+manuscript.
+
+[Download EIGCM v0.3.12](https://github.com/a200626190111/EIGCM/releases/tag/v0.3.12)
+for Windows x64 or Linux x86-64. Repeated runs can reuse completed steps
+in the same output directory. See [incremental runs](docs/CONFIGURATION.md#repeating-a-calculation)
+for cache behavior and [the optional solar disk check](docs/CONFIGURATION.md#experimental-solar-disk-visibility-check)
+for the limits of the experimental visibility shortcut.
 
 ## Included tools
 

@@ -28,6 +28,45 @@ namespace {
 
 std::set<std::string> path_reflection_modifiers;
 
+bool prune_terminal_rough = false;
+
+// In this restricted scene a Gaussian child cannot contribute to a 1R
+// target. Radiance excludes stray specular hits on a light (badcomponent
+// in source.c). A further shadow/reflection event would be a second bounce.
+// The explicit direct-light sample at the first hit is still required.
+bool simple_solar_scene()
+{
+    if (!direct_specular_only || dstrsrc != 0.0 || ambounce != 0 ||
+            shadthresh != 0.0 || shadcert != 1.0 || maxdepth <= 0 ||
+            cextinction[0] || cextinction[1] || cextinction[2])
+        return false;
+    for (OBJECT i = 0; i < nobjects; ++i) {
+        OBJREC *obj = objptr(i);
+        switch (obj->otype) {
+        case OBJ_FACE: case OBJ_RING: case OBJ_CONE: case OBJ_CYLINDER:
+        case OBJ_CUP: case OBJ_TUBE: case OBJ_SPHERE: case OBJ_BUBBLE:
+            // No local light geometry or unfamiliar material chains.
+            if (obj->omod != OVOID) {
+                const OBJREC *m = findmaterial(obj);
+                if (!m || (m->otype != MAT_PLASTIC && m->otype != MAT_METAL &&
+                           m->otype != MAT_GLASS))
+                    return false;
+            }
+            break;
+        case MOD_ALIAS: case MAT_PLASTIC: case MAT_METAL: case MAT_GLASS:
+        case MAT_LIGHT:
+            break;
+        case OBJ_SOURCE:
+            if (obj->omod == OVOID || objptr(obj->omod)->otype != MAT_LIGHT)
+                return false;
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
 int reject_specular_path(RAY *ray)
 {
     /* Some direct-light callers do not inspect rayorigin()'s return value.
@@ -44,6 +83,9 @@ int check_specular_path_spawn(RAY *ray, const RAY *parent)
 
     if (!(ray->rtype & RAYREFL))
         return 1;
+    if (prune_terminal_rough && parent->rpath_orders == 1u &&
+            ray->rtype == RSPECULAR && parent->rtarget >= 0)
+        return reject_specular_path(ray);
     if (ray->rtype & RAMBIENT)
         return reject_specular_path(ray);
 
@@ -262,6 +304,7 @@ public:
         manager_.Cleanup(true);
         direct_specular_only = previous_direct_specular_only_;
         ray_spawn_check = previous_spawn_check_;
+        prune_terminal_rough = false;
         path_reflection_modifiers.clear();
     }
 
@@ -283,6 +326,7 @@ public:
         if (sampling) initurand(0);
 #endif
         build_source_map();
+        simple_solar_scene_ = integrated_path_check_ && simple_solar_scene();
     }
 
     std::vector<SpecularMaterialInfo> inspect_specular_materials() const
@@ -381,6 +425,18 @@ public:
         workers = static_cast<int>(std::min<std::size_t>(workers, packets));
         Manager::TargetRay packet[Manager::MaxTargetRows];
         unsigned int pending = 0;
+#endif
+#ifdef _WIN32
+        // Windows resets the random stream for every primary ray.
+        prune_terminal_rough = simple_solar_scene_;
+#else
+        // A serial renderer shares its random stream with later 2R rays.
+        // Only forked, exclusively 1R batches have an isolated stream.
+        // ClearModifiers retires these children after each trace.
+        prune_terminal_rough = simple_solar_scene_ && workers > 1 &&
+            std::all_of(rays.begin(), rays.end(), [](const SpecularContribRay &r) {
+                return r.reflection_orders == 1u;
+            });
 #endif
         if (manager_.SetThreadCount(workers) != workers)
             throw std::runtime_error(
@@ -481,6 +537,7 @@ private:
     int previous_direct_specular_only_;
     int (*previous_spawn_check_)(RAY *, const RAY *);
     bool integrated_path_check_;
+    bool simple_solar_scene_ = false;
     std::map<std::string, int> source_by_modifier_;
     RcontribSimulManager manager_;
 #ifdef _WIN32

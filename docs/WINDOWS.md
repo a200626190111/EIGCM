@@ -1,4 +1,4 @@
-# EIGCM 0.3.11 | Windows x64 preview
+# EIGCM 0.3.12 | Windows x64 preview
 
 Extract the entire archive into a writable folder such as D:\EIGCM.
 Keep eigcm.exe, _internal, bin, lib and cases together. No WSL, Bash,
@@ -27,6 +27,21 @@ files valid and use forward slashes inside configuration values. See
 docs/CONFIGURATION.md for automatic window groups and manual overrides.
 The scheduler accepts the same configuration on Linux. Embedded scene
 commands must be available on the target OS. The package includes xform.
+
+## Changes in 0.3.12
+
+Repeated runs in the same output directory reuse completed steps when
+their commands and files match. Changing the view directions can keep
+daylight matrices. Changing the daily time window can keep both view and
+daylight matrices. The first run rebuilds outputs without cache records.
+Use `--force` for independent timing runs or after changing external
+files that the scheduler cannot track.
+
+For supported scenes, `specularcontrast` skips redundant rough reflection
+branches when only one reflection is allowed. It keeps the direct lighting
+calculation at the reflecting surface. Rays that permit two reflections
+retain the original sampling procedure. The experimental solar disk
+visibility check remains off by default. See docs/CONFIGURATION.md.
 
 ## Changes in 0.3.11
 

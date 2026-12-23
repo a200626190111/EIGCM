@@ -35,7 +35,20 @@ def package(build, archive, manifest):
             # Prefer the bundled gendaymtx and dcglare2 with time-window support.
             text = text.replace("path_prepend = ../../build/bin:/usr/local/bin", "path_prepend =")
             cfg.write_text(text, encoding="utf-8")
-        (dest / "README.txt").write_text("""EIGCM 0.3.11 | Linux x86-64
+        (dest / "README.txt").write_text("""EIGCM 0.3.12 | Linux x86-64
+
+Repeated runs in the same output directory reuse completed steps when
+their commands and files match. Changing the view directions can keep
+daylight matrices. Changing the daily time window can keep both view and
+daylight matrices. The first run rebuilds outputs without cache records.
+Use `--force` for independent timing runs or after changing external
+files that the scheduler cannot track.
+
+For supported scenes, `specularcontrast` skips redundant rough reflection
+branches when only one reflection is allowed. It keeps the direct lighting
+calculation at the reflecting surface. Rays that permit two reflections
+retain the original sampling procedure. The experimental solar disk
+visibility check remains off by default. See docs/CONFIGURATION.md.
 
 Views at the same eye position can now share fine sampling grids for
 rough reflections. Each view retains its own visibility and solid-angle
